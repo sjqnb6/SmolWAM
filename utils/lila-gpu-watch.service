@@ -1,0 +1,12 @@
+[Unit]
+Description=Local GPU telemetry and incident capture for LiLa-WAM
+
+[Service]
+WorkingDirectory=/data/sjq/workspace/LiLa-WAM
+ExecStart=/usr/bin/python3 -u utils/gpu_watch.py
+Restart=on-failure
+RestartSec=15
+UMask=0077
+
+[Install]
+WantedBy=default.target
