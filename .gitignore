@@ -3,4 +3,5 @@
 /outputs/
 /swanlog/
 /log/
+/eval_result
 __pycache__/

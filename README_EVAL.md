@@ -4,29 +4,35 @@ Evaluation runs through two components:
 
 - `eval.sh` (this project root) — the entry point. It shards the task list,
   launches several worker processes in parallel, and aggregates their results.
-- `eval_vla_bridge.py` — the evaluation loop. **It must be placed in the
-  RoboTwin root directory**, NOT in this project:
-
-  ```
-  /home/yf/Desktop/Code/VLA/RoboTwin/RoboTwin/eval_vla_bridge.py
-  ```
-
-## Why the bridge lives in the RoboTwin directory
-
-RoboTwin internally uses many paths relative to its root (e.g. `./assets/...`,
-`./task_config/...`). The bridge therefore runs with the RoboTwin root as its
-working directory, so all of those paths resolve without modifying any
-existing RoboTwin code. The bridge is a NEW file — no RoboTwin code is changed.
-
-If you move or re-clone RoboTwin, copy `eval_vla_bridge.py` into the new
-RoboTwin root and update `ROBOTWIN_ROOT` in `eval.sh` accordingly.
+- `eval_vla_bridge.py` — the evaluation loop. It imports RoboTwin from
+  `ROBOTWIN_ROOT` and uses that directory as its working directory so that
+  RoboTwin's asset paths resolve correctly.
 
 ## Usage
 
 ```bash
-conda activate RoboTwin     # or: PYTHON=/path/to/python bash eval.sh
-bash eval.sh
+conda activate RoboTwin
+ROBOTWIN_ROOT=/path/to/RoboTwin CHECKPOINT_PATH=/path/to/checkpoint.pt bash eval.sh
 ```
+
+`eval.sh` defaults to a sibling `RoboTwin` checkout. Pass any existing weights
+file via `CHECKPOINT_PATH`. The bridge reads `config.yaml` next to the weights
+by default. Use `CONFIG_PATH` to select another model config,
+`NORM_STATS_PATH` to select the training statistics, and `TASK_COND_DIR` to
+override the task condition directory. Relative model resource paths from
+the config resolve from the LiLa-WAM root when using `CHECKPOINT_PATH`.
+
+For a single-task smoke test, launch the same bridge directly.
+
+```bash
+ROBOTWIN_ROOT=/path/to/RoboTwin python -u eval_vla_bridge.py \
+  --checkpoint_path /path/to/checkpoint.pt --task_names adjust_bottle --test_num 1
+```
+
+If SAPIEN reports `OIDN Error: unsupported device type: CUDA`, add
+`--disable_rt_denoiser` to the bridge command or set `DISABLE_RT_DENOISER=1`
+when running `eval.sh`. Camera rendering continues with ray tracing.
+Use the same denoiser setting for runs you intend to compare.
 
 To watch per-task success rates live while eval.sh is running, open a second
 terminal:
@@ -41,10 +47,10 @@ finished tasks and an overall line.
 Edit the top of `eval.sh` to configure the run:
 
 - `TASKS` — uncomment the tasks to evaluate
-- `NUM_WORKERS` — number of parallel worker processes (default 4); tasks are
+- `NUM_WORKERS` — number of parallel worker processes (default 2); tasks are
   distributed round-robin, each worker evaluates its shard sequentially in a
   single process
-- `CKPT_SETTING` / `CHECKPOINT_EP` — checkpoint to evaluate
+- `CKPT_SETTING` / `CHECKPOINT_EP` — legacy checkpoint selection under `checkpoints_vla/`
 - `TEST_NUM` — episodes per task
 - `TASK_CONFIG` / `INSTRUCTION_TYPE` — `demo_clean`/`demo_randomized`,
   `unseen`/`seen`
@@ -57,7 +63,10 @@ Edit the top of `eval.sh` to configure the run:
 - `eval_result/logs/worker_<i>.log` — per-worker logs
 - `eval_result/bridge_results/worker_<i>.json` — machine-readable results
 - `eval_result/<task>/test_policy/<task_config>/<ckpt>/<timestamp>/result.txt`
-  — per-task result (and videos if `eval_video_log` is enabled)
+  — per-task result. Selected episode videos are saved alongside it when
+  `eval_video_log` is enabled. All tasks and workers share a limit of two
+  successful and two failed videos per run. Filenames include the outcome,
+  episode index, and seed.
 
 The final per-task and average success rates are printed at the end of the
 `eval.sh` run.

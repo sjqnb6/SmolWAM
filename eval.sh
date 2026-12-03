@@ -3,8 +3,8 @@
 #
 # How it works: the task list is split into NUM_WORKERS shards (round-robin).
 # Each shard is evaluated sequentially by one independent subprocess running
-# RoboTwin-side eval_vla_bridge.py (cwd = RoboTwin root, so RoboTwin's
-# internal relative paths work without modifying any RoboTwin code).
+# eval_vla_bridge.py (cwd = RoboTwin root, so RoboTwin's internal relative
+# paths resolve correctly).
 # Finally the per-worker result JSONs are aggregated.
 #
 # Usage:
@@ -17,20 +17,34 @@
 set -u
 
 VLA_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-ROBOTWIN_ROOT="/home/yf/Desktop/Code/VLA/RoboTwin/RoboTwin"
-BRIDGE_SCRIPT="$ROBOTWIN_ROOT/eval_vla_bridge.py"
+ROBOTWIN_ROOT="${ROBOTWIN_ROOT:-$VLA_ROOT/../RoboTwin}"
+BRIDGE_SCRIPT="$VLA_ROOT/eval_vla_bridge.py"
 PYTHON="${PYTHON:-python}"
 
 # ===== Eval config =====
-CKPT_SETTING="sft_2026-07-25_22-40-05"
-CHECKPOINT_EP="4"
-TASK_CONFIG="demo_clean"            # demo_clean / demo_randomized
+CKPT_SETTING="${CKPT_SETTING:-sft_2026-07-25_22-40-05}"
+CHECKPOINT_EP="${CHECKPOINT_EP:-4}"
+TASK_CONFIG="${TASK_CONFIG:-demo_clean}"   # demo_clean / demo_randomized
 INSTRUCTION_TYPE="unseen"           # unseen / seen
-NORM_STATS_PATH="utils/stat-500-all.json"
-CONFIG_PATH="configs/robotwin_all.yaml"
+NORM_STATS_PATH="${NORM_STATS_PATH:-utils/stat-500-all.json}"
 SEED=0
-TEST_NUM=5
-NUM_WORKERS=2                       # parallel processes (each holds its own GPU memory)
+TEST_NUM="${TEST_NUM:-5}"
+NUM_WORKERS="${NUM_WORKERS:-2}"             # each worker holds its own GPU memory
+
+if [ -n "${CHECKPOINT_PATH:-}" ]; then
+    bridge_args=(--checkpoint_path "$CHECKPOINT_PATH")
+else
+    bridge_args=(--ckpt_setting "$CKPT_SETTING" --checkpoint_ep "$CHECKPOINT_EP")
+fi
+if [ -n "${CONFIG_PATH:-}" ]; then
+    bridge_args+=(--config_path "$CONFIG_PATH")
+fi
+if [ -n "${TASK_COND_DIR:-}" ]; then
+    bridge_args+=(--task_cond_dir "$TASK_COND_DIR")
+fi
+if [ "${DISABLE_RT_DENOISER:-0}" = 1 ]; then
+    bridge_args+=(--disable_rt_denoiser)
+fi
 
 # ===== Task list (commented-out tasks are skipped) =====
 TASKS=(
@@ -108,6 +122,8 @@ if [ ${#TASKS[@]} -eq 0 ]; then
     exit 1
 fi
 
+VIDEO_QUOTA_DIR="$(mktemp -d -t lilawam-video-quota-XXXXXXXX)" || exit 1
+
 # ===== Round-robin sharding and parallel launch =====
 pids=()
 worker_ids=()
@@ -120,19 +136,16 @@ for ((w = 0; w < NUM_WORKERS; w++)); do
 
     echo "[worker $w] tasks: ${chunk[*]}"
     (
-        cd "$ROBOTWIN_ROOT" || exit 1
-        "$PYTHON" "$BRIDGE_SCRIPT" \
+        ROBOTWIN_ROOT="$ROBOTWIN_ROOT" "$PYTHON" "$BRIDGE_SCRIPT" \
             --task_names "${chunk[@]}" \
             --task_config "$TASK_CONFIG" \
             --instruction_type "$INSTRUCTION_TYPE" \
-            --ckpt_setting "$CKPT_SETTING" \
-            --checkpoint_ep "$CHECKPOINT_EP" \
-            --model_base_path "$VLA_ROOT" \
+            "${bridge_args[@]}" \
             --norm_stats_path "$NORM_STATS_PATH" \
-            --config_path "$CONFIG_PATH" \
             --vla_root "$VLA_ROOT" \
             --save_root "$SAVE_ROOT" \
             --result_json "$RESULT_DIR/worker_$w.json" \
+            --video_quota_dir "$VIDEO_QUOTA_DIR" \
             --seed "$SEED" \
             --test_num "$TEST_NUM" \
             > "$LOG_DIR/worker_$w.log" 2>&1
@@ -149,6 +162,8 @@ for idx in "${!pids[@]}"; do
         fail=1
     fi
 done
+
+rm -rf -- "$VIDEO_QUOTA_DIR"
 
 # ===== Aggregate results from all workers =====
 "$PYTHON" - "$RESULT_DIR" <<'EOF'

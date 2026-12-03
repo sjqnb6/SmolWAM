@@ -79,6 +79,8 @@ model:
   #     tokens evolved by the DiT) as KV, cosine loss
   future_feat:
     enabled: true
+    transport_slots: 0      # Positive: replace the dense decoder with a patch transport field read by the action head.
+    read_transport: true    # Set false for the auxiliary-only ablation with the same transport checkpoint.
     target_layer: -4        # which DINO hidden layer to supervise against
     num_decoder_layers: 4
     num_heads: 4

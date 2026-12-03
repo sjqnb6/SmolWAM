@@ -372,9 +372,12 @@ class RobotWinTaskDataset(data.Dataset):
 
 
 def create_dataset(config: Any, val: bool = False):
-    """
-    Factory function: create a RobotWinTaskDataset instance (DINOv3 version)
-    """
+    """Build the dataset for the configured training source."""
+    if config.dataset.get('type') == 'libero':
+        from .libero import LiberoLeRobotDataset
+
+        return LiberoLeRobotDataset(config)
+
     from omegaconf import OmegaConf
     indices_config = OmegaConf.to_container(config.dataset.indices_config, resolve=True)
 

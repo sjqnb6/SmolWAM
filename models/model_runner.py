@@ -88,9 +88,24 @@ class ModelFactory:
         # Future-frame patch token count (number of queries for dense prediction); image_size=(W,H)
         img_w, img_h = tuple(config.dataset.image_size)
         num_patches = (img_h // patch_size) * (img_w // patch_size)
+        transport_slots = ff_cfg.get('transport_slots', 0)
+        if config.dataset.get('type') == 'libero':
+            if transport_slots:
+                raise ValueError("LIBERO dual-view training requires the dense future-feature decoder")
+            num_patches *= len(config.dataset.camera_names)
+        transport_layer = 0
+        if transport_slots:
+            layers = list(ve_cfg.feat_layers)
+            target_layer = ff_cfg.get('target_layer', -1)
+            if target_layer not in layers:
+                raise ValueError("Patch transport requires future_feat.target_layer in vision_encoder.feat_layers")
+            transport_layer = layers.index(target_layer)
         logger.info(f"Fusion mode: {fusion_mode} "
                     f"(concat_out_dim={concat_out_dim}, proj={concat_proj_type}, pre_norm={concat_pre_norm})")
-        if use_future_feat:
+        if transport_slots:
+            logger.info("Patch transport: %d motion slots, grid=%dx%d, DINO layer=%s",
+                        transport_slots, img_w // patch_size, img_h // patch_size, target_layer)
+        elif use_future_feat:
             logger.info(f"Future-Feat Prediction ENABLED: "
                         f"num_queries(num_patches)={num_patches}, out_dim={dino_hidden_size}")
 
@@ -117,6 +132,10 @@ class ModelFactory:
             future_feat_out_dim=dino_hidden_size,
             future_feat_depth=future_feat_depth,
             future_feat_heads=future_feat_heads,
+            transport_slots=transport_slots,
+            transport_grid=(img_h // patch_size, img_w // patch_size),
+            transport_layer=transport_layer,
+            read_transport=ff_cfg.get('read_transport', True),
         )
         return model
 
@@ -140,6 +159,7 @@ class VLAWrapper(nn.Module):
                  norm_stats_path,
                  train_config=None,
                  future_feat_target_layer=-1,
+                 norm_stats_key='robotwin2',
                  ):
         super().__init__()
         self.vision_encoder = vision_encoder
@@ -177,15 +197,15 @@ class VLAWrapper(nn.Module):
                     f"include_cls_register={self.include_cls_register}")
 
         # Load normalization stats
-        self.load_norm_stats(norm_stats_path)
+        self.load_norm_stats(norm_stats_path, norm_stats_key)
 
-    def load_norm_stats(self, path):
+    def load_norm_stats(self, path, key='robotwin2'):
         """Read JSON and load action / state min/max for normalization"""
         logger.info(f"Loading normalization stats from {path}...")
         with open(path, 'r') as f:
             data = json.load(f)
 
-        stats = data['robotwin2']
+        stats = data[key]
         action_stats = stats['action']
         state_stats = stats['state']
 
@@ -201,29 +221,24 @@ class VLAWrapper(nn.Module):
         self.register_buffer('state_max', state_max)
         logger.info(f"Loaded State stats - Dim: {len(state_stats['min'])}")
 
-    @torch.no_grad()
-    def get_vision_features(self, pixel_values):
-        """
-        Extract DINOv3 multi-layer hidden states.
-
-        Args:
-            pixel_values: (B, 3, H, W), ImageNet normalized
-
-        Returns:
-            List[Tensor(B, N, hidden_size)] with length = len(feat_layers), ordered as feat_layers.
-            If include_cls_register=True, N = 1 + num_register_tokens + num_patches
-            otherwise N = num_patches (the first 1 + num_register_tokens tokens are dropped)
-        """
-        pixel_values = pixel_values.to(self.device, self.dtype)
+    def _encode_images(self, pixel_values):
+        batch_size = pixel_values.shape[0]
+        if pixel_values.ndim == 5:
+            pixel_values = pixel_values.flatten(0, 1)
         outputs = self.vision_encoder(
-            pixel_values=pixel_values,
+            pixel_values=pixel_values.to(self.device, self.dtype),
             output_hidden_states=True,
             return_dict=True,
         )
-        # hidden_states is a tuple of length num_hidden_layers + 1:
-        # [0] is the embedding output, [1..num_layers] are the transformer block outputs
-        # feat_layer = -1 -> last layer
-        hidden_states = outputs.hidden_states
+        return outputs.hidden_states, batch_size
+
+    @torch.no_grad()
+    def get_vision_features(self, pixel_values):
+        """
+        Encode ImageNet-normalized single images (B, 3, H, W) or views (B, V, 3, H, W).
+        Return one (B, N, hidden_size) tensor per layer, concatenating tokens from each view.
+        """
+        hidden_states, batch_size = self._encode_images(pixel_values)
 
         feats_list = []
         for layer_idx in self.feat_layers:
@@ -231,32 +246,15 @@ class VLAWrapper(nn.Module):
             if not self.include_cls_register:
                 skip = 1 + self.num_register_tokens
                 h = h[:, skip:, :]
-            feats_list.append(h)
+            feats_list.append(h.reshape(batch_size, -1, h.shape[-1]))
         return feats_list
 
     @torch.no_grad()
     def get_future_target_features(self, future_pixel_values):
-        """
-        Extract future-frame DINO patch token features as the supervision target
-        for future-feature prediction (frozen, no gradient).
-
-        Args:
-            future_pixel_values: (B, 3, H, W), ImageNet normalized
-
-        Returns:
-            Tensor(B, P, hidden_size): patch tokens only (1 CLS + R registers dropped),
-            taken from layer future_feat_target_layer
-        """
-        future_pixel_values = future_pixel_values.to(self.device, self.dtype)
-        outputs = self.vision_encoder(
-            pixel_values=future_pixel_values,
-            output_hidden_states=True,
-            return_dict=True,
-        )
-        h = outputs.hidden_states[self.future_feat_target_layer]   # (B, 1+R+P, D)
-        skip = 1 + self.num_register_tokens
-        h = h[:, skip:, :]                                          # (B, P, D) patch tokens only
-        return h
+        """Concatenate DINO patch targets from the future frame of each view."""
+        hidden_states, batch_size = self._encode_images(future_pixel_values)
+        h = hidden_states[self.future_feat_target_layer][:, 1 + self.num_register_tokens:, :]
+        return h.reshape(batch_size, -1, h.shape[-1])
 
     def _normalize_tensor(self, x, min_val, max_val):
         min_v = min_val.to(device=x.device, dtype=x.dtype)
@@ -287,7 +285,7 @@ class VLAWrapper(nn.Module):
     def forward(self, batch):
         """Forward pass and loss computation"""
         # 1. Vision features (multi-layer DINO)
-        pixel_values = batch['pixel_values']      # (B, 3, H, W)
+        pixel_values = batch['pixel_values']
         dino_features_list = self.get_vision_features(pixel_values)
 
         # 2. Action / State preparation

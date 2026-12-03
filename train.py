@@ -81,7 +81,7 @@ def start_swanlab(config, timestamp, dataset, batches_per_epoch):
         config={
             'training': OmegaConf.to_container(config.training, resolve=True),
             'common': OmegaConf.to_container(config.common, resolve=True),
-            'data_mode': config.dataset.data_mode,
+            'data_mode': config.dataset.get('data_mode', 'all'),
             'image_size': list(config.dataset.image_size),
             'episodes': len(dataset.episode_metadata),
             'frames': len(dataset),
@@ -94,9 +94,10 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="VLA Training Script (DINOv3) - two-stage LR version")
     parser.add_argument("--config", type=str, default="./configs/robotwin_all.yaml",
                         help="Path to config file")
-    parser.add_argument("--norm_stats_path", type=str, 
-                        default="./utils/stat-500-all.json",
-                        help="Path to normalization stats")
+    parser.add_argument("--transport_slots", type=int, default=None,
+                        help="Override model.future_feat.transport_slots (0: baseline, positive: patch transport)")
+    parser.add_argument("--norm_stats_path", type=str, default=None,
+                        help="Override the dataset's prepared statistics path")
     parser.add_argument("--save_dir", type=str, default="./checkpoints_vla",
                         help="Directory to save checkpoints")
     parser.add_argument("--resume", type=str, default=None,
@@ -124,6 +125,20 @@ if __name__ == "__main__":
     logger.info(f"Using device: {device}, Precision: {dtype}")
 
     config = load_config(args.config)
+    is_libero = config.dataset.get('type') == 'libero'
+    norm_stats_path = args.norm_stats_path or './utils/stat-500-all.json'
+    if is_libero:
+        if args.norm_stats_path is not None:
+            config.dataset.norm_stats_path = args.norm_stats_path
+        norm_stats_path = os.path.expanduser(config.dataset.norm_stats_path)
+    if args.transport_slots is not None:
+        config.model.future_feat.transport_slots = args.transport_slots
+    eval_enabled = is_libero and config.get('evaluation', {}).get('enabled', False)
+    if eval_enabled:
+        from utils.async_libero_eval import AsyncLiberoEvaluator
+        from utils.eval_libero import validate_settings
+
+        validate_settings(config)
     tracking = config.get('swanlab', {})
     log_every_n_steps = tracking.get('log_every_n_steps', 20)
     if tracking.get('enabled', False) and tracking.get('mode') != 'disabled':
@@ -164,8 +179,16 @@ if __name__ == "__main__":
         pin_memory=config.system.pin_memory,
         collate_fn=collate_fn,
         drop_last=True,
+        persistent_workers=is_libero and config.system.num_workers > 0,
     )
     logger.info(f"Dataset Size: {len(train_dataset)} | Batches per Epoch: {len(train_dataloader)}")
+    schedule_steps_per_epoch = len(train_dataloader)
+    if is_libero:
+        schedule_steps_per_epoch //= grad_accum_steps
+        if schedule_steps_per_epoch == 0:
+            raise ValueError("LIBERO needs at least one complete optimizer update per epoch")
+        logger.info("LIBERO optimizer updates: %d per epoch, %d total",
+                    schedule_steps_per_epoch, epochs * schedule_steps_per_epoch)
 
     # =========================================================================
     # 3. Model
@@ -183,8 +206,10 @@ if __name__ == "__main__":
     # Task condition vector dim (uses DINOv3 hidden_size; controlled by use_task_cond)
     use_task_cond = config.model.get('use_task_cond', False)
     task_cond_dim = dino_hidden_size if use_task_cond else None
+    task_cond_location = (f"file={norm_stats_path}" if is_libero
+                          else f"dir={config.dataset.get('task_cond_dir', None)}")
     logger.info(f"Task Condition: {'ENABLED' if use_task_cond else 'DISABLED'}"
-                + (f" (dim={task_cond_dim}, dir={config.dataset.get('task_cond_dir', None)})" if use_task_cond else ""))
+                + (f" (dim={task_cond_dim}, {task_cond_location})" if use_task_cond else ""))
 
     # Future feature prediction config (logging)
     ff_cfg = config.model.get('future_feat', {})
@@ -217,9 +242,10 @@ if __name__ == "__main__":
         num_register_tokens=num_register_tokens,
         device=device,
         dtype=dtype,
-        norm_stats_path=args.norm_stats_path,
+        norm_stats_path=norm_stats_path,
         train_config=train_config_dict,
         future_feat_target_layer=ff_cfg.get('target_layer', -1) if ff_cfg else -1,
+        norm_stats_key='libero' if is_libero else 'robotwin2',
     )
 
     # =========================================================================
@@ -234,7 +260,7 @@ if __name__ == "__main__":
 
     scheduler = CosineAnnealingLR(
         optimizer,
-        T_max=epochs * len(train_dataloader),
+        T_max=epochs * schedule_steps_per_epoch,
         eta_min=lr_min,
     )
 
@@ -278,15 +304,17 @@ if __name__ == "__main__":
         if 'scheduler_state_dict' in ckpt:
             scheduler.load_state_dict(ckpt['scheduler_state_dict'])
         else:
-            steps_done = ckpt['epoch'] * len(train_dataloader)
+            steps_done = ckpt['epoch'] * schedule_steps_per_epoch
             for _ in range(steps_done):
                 scheduler.step()
             logger.warning("Old checkpoint without scheduler_state_dict; "
                            "scheduler advanced manually (lr may drift slightly).")
 
         start_epoch = ckpt['epoch']
-        global_step = ckpt.get('global_step',
-                               start_epoch * len(train_dataloader) // grad_accum_steps)
+        updates_done = start_epoch * schedule_steps_per_epoch
+        if not is_libero:
+            updates_done //= grad_accum_steps
+        global_step = ckpt.get('global_step', updates_done)
         logger.info(f"Resumed at epoch={start_epoch}, global_step={global_step}, "
                     f"lr={optimizer.param_groups[0]['lr']:.2e}")
 
@@ -303,7 +331,8 @@ if __name__ == "__main__":
     loss_logger = LossLogger(log_dir="log/loss")
 
     first_optimizer_step = global_step + 1
-    with start_swanlab(config, timestamp, train_dataset, len(train_dataloader)) as swan_run:
+    evaluation = AsyncLiberoEvaluator(config.evaluation, run_save_dir) if eval_enabled else nullcontext()
+    with start_swanlab(config, timestamp, train_dataset, len(train_dataloader)) as swan_run, evaluation as evaluator:
         for epoch in range(start_epoch, epochs):
             model.train()
             epoch_loss = 0.0
@@ -336,6 +365,8 @@ if __name__ == "__main__":
                 global_step += 1
 
                 loss_logger.log(epoch + 1, step + 1, global_step, current_step_loss)
+                if evaluator is not None:
+                    evaluator.poll(swan_run)
 
                 if swan_run is not None:
                     if global_step == first_optimizer_step or global_step % log_every_n_steps == 0:
@@ -369,6 +400,7 @@ if __name__ == "__main__":
                 swan_run.log({'epoch/index': epoch + 1, 'epoch/loss': avg_loss,
                               'epoch/seconds': elapsed}, step=global_step)
 
+            ckpt_path = None
             if (epoch + 1) % save_interval_epoch == 0 or (epoch + 1) == epochs:
                 ckpt_name = f"checkpoint_epoch_{epoch+1}.pt"
                 ckpt_path = os.path.join(run_save_dir, ckpt_name)
@@ -382,5 +414,11 @@ if __name__ == "__main__":
                 }
                 torch.save(save_dict, ckpt_path)
                 logger.info(f"Saved checkpoint to {ckpt_path}")
+            if evaluator is not None:
+                evaluator.submit(epoch + 1, global_step, action_model, ckpt_path)
+                evaluator.poll(swan_run)
+
+        if evaluator is not None:
+            evaluator.finish(swan_run)
 
     logger.info("Training Complete.")

@@ -3,6 +3,8 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from .patch_transport import PatchTransport
+
 
 def get_1d_sincos_pos_embed(embed_dim, length):
     """
@@ -266,6 +268,10 @@ class VLAModel(nn.Module):
                  future_feat_out_dim=None,            # = DINO hidden_size; None -> = dino_feat_dims[0]
                  future_feat_depth=2,
                  future_feat_heads=4,
+                 transport_slots=0,
+                 transport_grid=None,
+                 transport_layer=0,
+                 read_transport=True,
                  ):
         super().__init__()
         self.hidden_dim = hidden_dim
@@ -362,7 +368,16 @@ class VLAModel(nn.Module):
         self.output_proj = nn.Linear(hidden_dim, action_dim)
 
         # --- 7. Future Feature Prediction Decoder (optional) ---
-        if self.use_future_feat:
+        self.transport = None
+        self.read_transport = read_transport
+        if transport_slots:
+            if transport_slots < 1 or not use_future_feat or transport_grid is None:
+                raise ValueError("Patch transport requires positive slots, a patch grid and future supervision")
+            self.transport_layer = transport_layer
+            self.transport = PatchTransport(
+                dino_feat_dims[transport_layer], hidden_dim, action_dim, transport_grid, transport_slots
+            )
+        elif self.use_future_feat:
             assert future_feat_num_queries is not None, \
                 "use_future_feat=True requires future_feat_num_queries (= future-frame patch token count)"
             ff_out_dim = future_feat_out_dim if future_feat_out_dim is not None else dino_feat_dims[0]
@@ -454,10 +469,19 @@ class VLAModel(nn.Module):
         # used as cond tokens for future-feature prediction
         cond_tokens = x[:, self.action_len:, :]
 
-        return {
+        result = {
             "final_pred": final_pred,
             "cond_tokens": cond_tokens,
         }
+        if self.transport is not None:
+            height, width = self.transport.grid_shape
+            patches = dino_features_list[self.transport_layer][:, -(height * width):]
+            update, field = self.transport(patches, cond_tokens, x_action_out)
+            if self.read_transport:
+                result["final_pred"] = final_pred + update
+            result["transport_field"] = field
+            result["source_patches"] = patches
+        return result
 
 
 def calc_flow_matching_loss(
@@ -534,7 +558,10 @@ def calc_flow_matching_loss(
         # Gradients flow back into the adapter / DiT (auxiliary supervision that
         # shapes the representation); the target comes from the frozen DINO and
         # naturally carries no gradient
-        pred_future = model.future_feat_decoder(cond_tokens)        # (B, M, D_dino)
+        if model.transport is None:
+            pred_future = model.future_feat_decoder(cond_tokens)
+        else:
+            pred_future = model.transport.warp(preds["source_patches"], preds["transport_field"])
         loss_future_feat = future_feature_cosine_loss(pred_future, future_feat_target)
 
     # ==================== Total Loss ====================

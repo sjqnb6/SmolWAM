@@ -1,0 +1,86 @@
+common:
+  action_dim: 7
+  state_dim: 8
+  action_chunk_size: 12
+  proprio_len: 1
+
+dataset:
+  type: libero
+  dataset_dir: /data/sjq/workspace/lerobot/data/libero_all
+  camera_names: [observation.images.image, observation.images.wrist_image]
+  image_size: [256, 256]
+  future_frame_offset: 12
+  norm_stats_path: ./datasets/prepared_libero_all.json
+
+model:
+  num_registers: 2
+  use_task_cond: true
+  vision_encoder:
+    checkpoint_path: ./dinov3_pretrain/dinov3
+    feat_layers: [-8, -4]
+    include_cls_register: true
+    fusion_mode: concat
+    concat:
+      proj_type: linear
+      pre_norm: true
+      out_dim: null
+  future_feat:
+    enabled: true
+    target_layer: -4
+    num_decoder_layers: 4
+    num_heads: 4
+  action_expert:
+    depth: 12
+    hidden_size: 768
+    num_heads: 8
+    vlm_adapter_num_queries: 64
+    adapter_depth: 4
+
+training:
+  # Single GPU, effective batch 128.
+  batch_size: 16
+  grad_accum_steps: 8
+  epochs: 15
+  save_interval_epoch: 2
+  time_sampler: logit_normal
+  time_mu: 0.0
+  time_sigma: 1.0
+  learning_rate: 2e-4
+  lr_min: 5e-5
+  weight_decay: 1e-2
+  betas: [0.9, 0.99]
+  grad_clip_norm: 1.0
+  lambda_future_feat: 0.5
+  use_vel_weight: false
+  vel_weight_alpha: 0.2
+  vel_weight_sigma: 0.01
+
+swanlab:
+  enabled: true
+  mode: online
+  project: LiLa-WAM
+  experiment_name: libero-all-dual-view
+  tags: [libero, dual-view]
+  log_every_n_steps: 20  # optimizer updates
+  log_epoch: true
+
+evaluation:
+  enabled: true
+  every_n_epochs: 1
+  # Total rollouts per suite, distributed across its tasks. Set 0 to skip a suite.
+  episodes_per_suite: {spatial: 10, object: 10, goal: 10, long: 10}
+  max_steps: {spatial: 400, object: 400, goal: 400, long: 520}
+  execution_horizon: 6
+  denoise_steps: 10
+  render_size: 256
+  seed: 42
+  python: null  # null uses the training Python executable
+  device: cpu
+  renderer: osmesa
+  cuda_visible_devices: ''  # for a separate GPU, set this to its physical index and use cuda:0 with egl
+  cpu_threads: 4
+  timeout_seconds: 14400
+
+system:
+  num_workers: 8
+  pin_memory: true

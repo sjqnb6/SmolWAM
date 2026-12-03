@@ -58,6 +58,9 @@ class RobotWinInference:
         device: str = "cuda",
         dtype: torch.dtype = torch.bfloat16,
         task_name: str = None,
+        *,
+        resource_root: str = None,
+        task_cond_dir: str = None,
     ):
         self.device = device
         self.dtype = dtype
@@ -85,9 +88,11 @@ class RobotWinInference:
         # 2. Models
         logger.info(f"Loading Model from {checkpoint_path}...")
 
+        vision_path = self.config.model.vision_encoder.checkpoint_path
+        if resource_root:
+            vision_path = os.path.join(resource_root, vision_path)
         vision_encoder, dino_hidden_size, num_register_tokens, patch_size = ModelFactory.create_vision_encoder(
-            self.config.model.vision_encoder.checkpoint_path,
-            dtype, device,
+            vision_path, dtype, device,
         )
 
         feat_layers = list(self.config.model.vision_encoder.feat_layers)
@@ -96,7 +101,11 @@ class RobotWinInference:
         # Task condition vector config
         self.use_task_cond = self.config.model.get('use_task_cond', False)
         self.task_cond_dim = dino_hidden_size if self.use_task_cond else None
-        self.task_cond_dir = self.config.dataset.get('task_cond_dir', None) if self.use_task_cond else None
+        self.task_cond_dir = None
+        if self.use_task_cond:
+            self.task_cond_dir = task_cond_dir or self.config.dataset.get('task_cond_dir')
+            if resource_root and self.task_cond_dir:
+                self.task_cond_dir = os.path.join(resource_root, self.task_cond_dir)
         self.task_cond = None   # condition vector of the current task (B=1, D), set via set_task()
 
         action_model = ModelFactory.create_action_model(

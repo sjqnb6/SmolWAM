@@ -1,25 +1,25 @@
 # eval_vla_bridge.py
-# RoboTwin-side evaluation bridge script (a NEW file - no existing RoboTwin
-# code is modified). It is launched as a subprocess by eval.sh in the VLA
-# project (cwd = this directory), evaluates the tasks given by --task_names
-# sequentially within a single process, and imports the VLA model from the
-# VLA project via --vla_root.
+# Evaluate RoboTwin tasks sequentially in one process, using LiLa-WAM for
+# inference. RoboTwin resolves simulation assets relative to its root.
 import sys
 import os
 import subprocess
+import fcntl
+from contextlib import nullcontext
+from pathlib import Path
+from tempfile import TemporaryDirectory
 import matplotlib.pyplot as plt
 
-# RoboTwin internally uses many paths relative to its root directory
-# (./assets/..., ./task_config/...), so make sure the cwd is always the
-# directory containing this script (the RoboTwin root), no matter where
-# the process is launched from.
-os.chdir(os.path.dirname(os.path.abspath(__file__)))
+launch_root = Path.cwd()
+bridge_root = Path(__file__).resolve().parent
+robotwin_root = Path(os.environ.get("ROBOTWIN_ROOT", bridge_root)).resolve()
+sys.path.insert(0, str(robotwin_root))
+os.chdir(robotwin_root)
 
 from envs import CONFIGS_PATH
 from envs.utils.create_actor import UnStableError
 import torch
 import numpy as np
-from pathlib import Path
 
 import json
 import yaml
@@ -32,9 +32,21 @@ from description.utils.generate_episode_instructions import *
 import logging
 logging.getLogger("curobo").setLevel(logging.WARNING)
 
+VIDEOS_PER_OUTCOME = 2
 
-current_file_path = os.path.abspath(__file__)
-parent_directory = os.path.dirname(current_file_path)
+
+def disable_oidn():
+    from sapien import render
+
+    set_denoiser = render.set_ray_tracing_denoiser
+
+    def set_denoiser_without_oidn(name):
+        set_denoiser("none" if name == "oidn" else name)
+
+    # RoboTwin requests OIDN each time it initializes a scene, including
+    # the startup render test and the expert check before each rollout.
+    render.set_ray_tracing_denoiser = set_denoiser_without_oidn
+    print("[Render] OIDN ray-tracing denoiser disabled")
 
 
 def class_decorator(task_name):
@@ -56,7 +68,7 @@ def eval_function_decorator(policy_name, model_name):
 
 
 def get_camera_config(camera_type):
-    camera_config_path = os.path.join(parent_directory, "./task_config/_camera_config.yml")
+    camera_config_path = Path(CONFIGS_PATH) / "_camera_config.yml"
     assert os.path.isfile(camera_config_path), "task config file is missing"
     with open(camera_config_path, "r", encoding="utf-8") as f:
         args = yaml.load(f.read(), Loader=yaml.FullLoader)
@@ -76,16 +88,13 @@ def main(usr_args):
     task_name = usr_args["task_name"]
     task_config = usr_args["task_config"]
     ckpt_setting = usr_args["ckpt_setting"]
-    checkpoint_ep = usr_args["checkpoint_ep"]
-    model_base_path = usr_args["model_base_path"]
 
     policy_name = 'test_policy'
     instruction_type = usr_args["instruction_type"]
-    save_dir = None
-    video_save_dir = None
+    video_dir = None
     video_size = None
 
-    with open(f"./task_config/{task_config}.yml", "r", encoding="utf-8") as f:
+    with open(Path(CONFIGS_PATH) / f"{task_config}.yml", "r", encoding="utf-8") as f:
         args = yaml.load(f.read(), Loader=yaml.FullLoader)
     print('args:', args)
     args['task_name'] = task_name
@@ -103,7 +112,7 @@ def main(usr_args):
             raise "No embodiment files"
         return robot_file
 
-    with open(CONFIGS_PATH + "_camera_config.yml", "r", encoding="utf-8") as f:
+    with open(Path(CONFIGS_PATH) / "_camera_config.yml", "r", encoding="utf-8") as f:
         _camera_config = yaml.load(f.read(), Loader=yaml.FullLoader)
 
     head_camera_type = args["camera"]["head_camera_type"]
@@ -136,11 +145,9 @@ def main(usr_args):
     args["save_dir"] = str(save_dir)
 
     if args["eval_video_log"]:
-        video_save_dir = save_dir
+        video_dir = save_dir
         camera_config = get_camera_config(args["camera"]["head_camera_type"])
         video_size = str(camera_config["w"]) + "x" + str(camera_config["h"])
-        video_save_dir.mkdir(parents=True, exist_ok=True)
-        args["eval_video_save_dir"] = video_save_dir
 
     print("============= Config =============\n")
     print("\033[95mMessy Table:\033[0m " + str(args["domain_randomization"]["cluttered_table"]))
@@ -168,21 +175,6 @@ def main(usr_args):
     seed = usr_args["seed"]
     st_seed = 100000 * (1 + seed)
 
-    checkpoint_path = os.path.join(
-        model_base_path,
-        f"checkpoints_vla/{ckpt_setting}/checkpoint_epoch_{checkpoint_ep}.pt",
-    )
-
-    auto_config_path = os.path.join(os.path.dirname(checkpoint_path), "config.yaml")
-    if os.path.exists(auto_config_path):
-        config_path = auto_config_path
-        print(f"\033[92m[Config] Auto load checkpoint config: {config_path}\033[0m")
-    else:
-        config_path = os.path.join(model_base_path, usr_args["config_path"])
-        print(f"\033[93m[Config] not fine {auto_config_path}, return to: {config_path}\033[0m")
-
-    norm_stats_path = os.path.join(model_base_path, usr_args["norm_stats_path"])
-
     # =========================================================================
     # infer init (VLA-project-side model, imported lazily after sys.path setup)
     # =========================================================================
@@ -191,9 +183,11 @@ def main(usr_args):
     from robotwin_infer import RobotWinInference
 
     model = RobotWinInference(
-        config_path=config_path,
-        checkpoint_path=checkpoint_path,
-        norm_stats_path=norm_stats_path,
+        config_path=usr_args["config_path"],
+        checkpoint_path=usr_args["checkpoint_path"],
+        norm_stats_path=usr_args["norm_stats_path"],
+        resource_root=usr_args["resource_root"],
+        task_cond_dir=usr_args["task_cond_dir"],
     )
 
     if hasattr(model, "set_task"):
@@ -206,6 +200,8 @@ def main(usr_args):
                                    st_seed,
                                    test_num=usr_args["test_num"],
                                    video_size=video_size,
+                                   video_dir=video_dir,
+                                   video_quota_dir=usr_args["video_quota_dir"],
                                    instruction_type=instruction_type)
 
     file_path = save_dir / "result.txt"
@@ -287,6 +283,66 @@ def inspect_observation(obs, indent=0):
             print(f"{prefix}Key: {key:<20} | Type: {type(value).__name__:<10} | Value: {value}")
 
 
+def save_episode_video(pending_video, video_dir, video_quota_dir, episode_id, seed, success):
+    outcome = "success" if success else "failure"
+    with (video_quota_dir / ".lock").open("a") as lock_file:
+        fcntl.flock(lock_file, fcntl.LOCK_EX)
+        for index in range(VIDEOS_PER_OUTCOME):
+            slot = video_quota_dir / f"{outcome}-{index}.slot"
+            if slot.is_file():
+                continue
+            slot.unlink(missing_ok=True)
+            suffix = pending_video.parent.name.removeprefix(".episode-")
+            destination = video_dir / f"{outcome}_episode{episode_id}_seed{seed}_{suffix}.mp4"
+            # A slot counts only once its target exists, even if a worker is interrupted.
+            slot.symlink_to(destination)
+            pending_video.rename(destination)
+            print(f"[Video] Saved {destination}")
+            break
+
+
+def run_episode(task_env, model, instruction, video_size, video_dir, video_quota_dir, seed):
+    recording = TemporaryDirectory(prefix=".episode-", dir=video_dir) if video_dir else nullcontext()
+    with recording as temp_dir:
+        ffmpeg = None
+        if temp_dir is not None:
+            pending_video = Path(temp_dir) / "episode.pending"
+            ffmpeg = subprocess.Popen(
+                [
+                    "ffmpeg", "-y", "-loglevel", "error",
+                    "-f", "rawvideo", "-pixel_format", "rgb24",
+                    "-video_size", video_size,
+                    "-framerate", "10",
+                    "-i", "-",
+                    "-pix_fmt", "yuv420p",
+                    "-vcodec", "libx264", "-crf", "23",
+                    "-f", "mp4",
+                    str(pending_video),
+                ],
+                stdin=subprocess.PIPE,
+            )
+            task_env._set_eval_video_ffmpeg(ffmpeg)
+
+        success = False
+        try:
+            model.reset()
+            print("TASK_ENV.step_lim:", task_env.step_lim)
+            while task_env.take_action_cnt < task_env.step_lim:
+                observation = task_env.get_obs()
+                action = model.step(observation, instruction)
+                task_env.take_action(action, action_type="qpos")
+                if task_env.eval_success:
+                    success = True
+                    break
+        finally:
+            if ffmpeg is not None:
+                task_env._del_eval_video_ffmpeg()
+
+        if ffmpeg is not None and ffmpeg.returncode == 0 and pending_video.is_file():
+            save_episode_video(pending_video, video_dir, video_quota_dir, task_env.test_num, seed, success)
+        return success
+
+
 def eval_policy(task_name,
                 TASK_ENV,
                 args,
@@ -294,7 +350,9 @@ def eval_policy(task_name,
                 st_seed,
                 test_num=100,
                 video_size=None,
-                instruction_type=None):
+                instruction_type=None,
+                video_dir=None,
+                video_quota_dir=None):
     print(f"\033[34mTask Name: {args['task_name']}\033[0m")
 
     expert_check = True
@@ -346,7 +404,13 @@ def eval_policy(task_name,
 
         args["render_freq"] = render_freq
 
-        TASK_ENV.setup_demo(now_ep_num=now_id, seed=now_seed, is_test=True, **args)
+        episode_video_dir = None
+        if video_dir is not None:
+            retained = sum(slot.is_file() for slot in video_quota_dir.glob("*.slot"))
+            if retained < 2 * VIDEOS_PER_OUTCOME:
+                episode_video_dir = video_dir
+        rollout_args = {**args, "eval_video_save_dir": episode_video_dir}
+        TASK_ENV.setup_demo(now_ep_num=now_id, seed=now_seed, is_test=True, **rollout_args)
         episode_info_list = [episode_info["info"]]
         results = generate_episode_descriptions(args["task_name"], episode_info_list, test_num)
         instruction = np.random.choice(results[0][instruction_type])
@@ -354,41 +418,7 @@ def eval_policy(task_name,
 
         TASK_ENV.set_instruction(instruction=instruction)
 
-        if TASK_ENV.eval_video_path is not None:
-            ffmpeg = subprocess.Popen(
-                [
-                    "ffmpeg", "-y", "-loglevel", "error",
-                    "-f", "rawvideo", "-pixel_format", "rgb24",
-                    "-video_size", video_size,
-                    "-framerate", "10",
-                    "-i", "-",
-                    "-pix_fmt", "yuv420p",
-                    "-vcodec", "libx264", "-crf", "23",
-                    f"{TASK_ENV.eval_video_path}/episode{TASK_ENV.test_num}.mp4",
-                ],
-                stdin=subprocess.PIPE,
-            )
-            TASK_ENV._set_eval_video_ffmpeg(ffmpeg)
-
-        succ = False
-        model.reset()
-        print('TASK_ENV.step_lim:', TASK_ENV.step_lim)
-
-        step_counter = 0
-        while TASK_ENV.take_action_cnt < TASK_ENV.step_lim:
-            observation = TASK_ENV.get_obs()
-
-            current_action = model.step(observation, instruction)
-            TASK_ENV.take_action(current_action, action_type='qpos')
-
-            if TASK_ENV.eval_success:
-                succ = True
-                break
-
-            step_counter += 1
-
-        if TASK_ENV.eval_video_path is not None:
-            TASK_ENV._del_eval_video_ffmpeg()
+        succ = run_episode(TASK_ENV, model, instruction, video_size, episode_video_dir, video_quota_dir, now_seed)
 
         if succ:
             TASK_ENV.suc += 1
@@ -422,33 +452,76 @@ def parse_args_and_config():
                         help="tasks to evaluate sequentially in this process")
     parser.add_argument("--instruction_type", type=str, default='unseen')   # unseen / seen
     parser.add_argument("--task_config", type=str, default='demo_clean')    # demo_clean / demo_randomized
+    parser.add_argument("--disable_rt_denoiser", action="store_true",
+                        help="disable RoboTwin's OIDN denoiser, keeping ray-traced camera rendering")
 
-    parser.add_argument("--ckpt_setting", type=str, required=True)
-    parser.add_argument("--checkpoint_ep", type=str, required=True)
-    parser.add_argument("--model_base_path", type=str, required=True)
+    parser.add_argument("--checkpoint_path", help="path to an existing action-model checkpoint")
+    parser.add_argument("--ckpt_setting", type=str)
+    parser.add_argument("--checkpoint_ep", type=str)
+    parser.add_argument("--model_base_path", help="base for legacy checkpoints and config files")
     parser.add_argument("--norm_stats_path", type=str, default='utils/stat-500-all.json')
-    parser.add_argument("--config_path", type=str, default='configs/robotwin_all.yaml')
+    parser.add_argument("--config_path", help="model config (defaults to config.yaml beside the checkpoint)")
+    parser.add_argument("--task_cond_dir", help="override the task condition directory in the model config")
 
-    parser.add_argument("--vla_root", type=str, required=True,
+    parser.add_argument("--vla_root", type=str, default=str(bridge_root),
                         help="VLA project root (used to import robotwin_infer)")
-    parser.add_argument("--save_root", type=str, required=True,
-                        help="absolute path of the eval output root directory")
+    parser.add_argument("--save_root", type=str,
+                        help="eval output root (defaults to eval_result in the VLA project)")
     parser.add_argument("--result_json", type=str, default=None,
                         help="absolute path of the machine-readable result output")
+    parser.add_argument("--video_quota_dir", type=Path,
+                        help="temporary directory for workers to share video quota")
 
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--test_num", type=int, default=50,
                         help="Number of test episodes per task")
 
     args = parser.parse_args()
+    vla_root = Path(launch_root, args.vla_root)
+    model_base = Path(launch_root, args.model_base_path) if args.model_base_path else vla_root
+
+    direct_checkpoint = args.checkpoint_path is not None
+    if direct_checkpoint:
+        checkpoint = launch_root / Path(args.checkpoint_path).expanduser()
+        args.ckpt_setting = args.ckpt_setting or f"{checkpoint.parent.name}_{checkpoint.stem}"
+    else:
+        if not args.ckpt_setting or not args.checkpoint_ep:
+            parser.error("provide --checkpoint_path or both --ckpt_setting and --checkpoint_ep")
+        checkpoint = model_base / "checkpoints_vla" / args.ckpt_setting / f"checkpoint_epoch_{args.checkpoint_ep}.pt"
+    if not checkpoint.is_file():
+        parser.error(f"checkpoint not found: {checkpoint}")
+
+    saved_config = checkpoint.with_name("config.yaml")
+    if direct_checkpoint and args.config_path:
+        config = model_base / args.config_path
+    elif saved_config.is_file():
+        config = saved_config
+    else:
+        config = model_base / (args.config_path or "configs/robotwin_all.yaml")
+    args.checkpoint_path = str(checkpoint)
+    args.config_path = str(config)
+    args.norm_stats_path = str(model_base / args.norm_stats_path)
+    args.vla_root = str(vla_root)
+    args.resource_root = str(vla_root) if direct_checkpoint else None
+    if args.task_cond_dir:
+        args.task_cond_dir = str(vla_root / args.task_cond_dir)
+    args.save_root = str(launch_root / args.save_root if args.save_root else vla_root / "eval_result")
+    if args.result_json:
+        args.result_json = str(launch_root / args.result_json)
+    if args.video_quota_dir is not None:
+        args.video_quota_dir = launch_root / args.video_quota_dir
     return vars(args)
 
 
 if __name__ == "__main__":
-    from script.test_render import Sapien_TEST
-    Sapien_TEST()
-
     usr_args = parse_args_and_config()
+    if usr_args["video_quota_dir"] is None:
+        video_quota = TemporaryDirectory(prefix="lilawam-video-quota-")
+        usr_args["video_quota_dir"] = Path(video_quota.name)
+    if usr_args["disable_rt_denoiser"]:
+        disable_oidn()
+    render_package = "scripts" if (robotwin_root / "scripts" / "test_render.py").is_file() else "script"
+    importlib.import_module(f"{render_package}.test_render").Sapien_TEST()
 
     results = []
     for t_name in usr_args["task_names"]:
