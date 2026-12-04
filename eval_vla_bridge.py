@@ -6,6 +6,7 @@ import os
 import subprocess
 import fcntl
 from contextlib import nullcontext
+from math import isfinite
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import matplotlib.pyplot as plt
@@ -33,6 +34,7 @@ import logging
 logging.getLogger("curobo").setLevel(logging.WARNING)
 
 VIDEOS_PER_OUTCOME = 2
+DEFAULT_VIDEO_FPS = 10
 
 
 def disable_oidn():
@@ -202,6 +204,7 @@ def main(usr_args):
                                    video_size=video_size,
                                    video_dir=video_dir,
                                    video_quota_dir=usr_args["video_quota_dir"],
+                                   video_fps=usr_args["video_fps"],
                                    instruction_type=instruction_type)
 
     file_path = save_dir / "result.txt"
@@ -301,7 +304,8 @@ def save_episode_video(pending_video, video_dir, video_quota_dir, episode_id, se
             break
 
 
-def run_episode(task_env, model, instruction, video_size, video_dir, video_quota_dir, seed):
+def run_episode(task_env, model, instruction, video_size, video_dir, video_quota_dir, seed,
+                video_fps=DEFAULT_VIDEO_FPS):
     recording = TemporaryDirectory(prefix=".episode-", dir=video_dir) if video_dir else nullcontext()
     with recording as temp_dir:
         ffmpeg = None
@@ -312,7 +316,7 @@ def run_episode(task_env, model, instruction, video_size, video_dir, video_quota
                     "ffmpeg", "-y", "-loglevel", "error",
                     "-f", "rawvideo", "-pixel_format", "rgb24",
                     "-video_size", video_size,
-                    "-framerate", "10",
+                    "-framerate", str(video_fps),
                     "-i", "-",
                     "-pix_fmt", "yuv420p",
                     "-vcodec", "libx264", "-crf", "23",
@@ -352,7 +356,8 @@ def eval_policy(task_name,
                 video_size=None,
                 instruction_type=None,
                 video_dir=None,
-                video_quota_dir=None):
+                video_quota_dir=None,
+                video_fps=DEFAULT_VIDEO_FPS):
     print(f"\033[34mTask Name: {args['task_name']}\033[0m")
 
     expert_check = True
@@ -418,7 +423,8 @@ def eval_policy(task_name,
 
         TASK_ENV.set_instruction(instruction=instruction)
 
-        succ = run_episode(TASK_ENV, model, instruction, video_size, episode_video_dir, video_quota_dir, now_seed)
+        succ = run_episode(TASK_ENV, model, instruction, video_size, episode_video_dir,
+                           video_quota_dir, now_seed, video_fps=video_fps)
 
         if succ:
             TASK_ENV.suc += 1
@@ -471,12 +477,16 @@ def parse_args_and_config():
                         help="absolute path of the machine-readable result output")
     parser.add_argument("--video_quota_dir", type=Path,
                         help="temporary directory for workers to share video quota")
+    parser.add_argument("--video_fps", type=float, default=DEFAULT_VIDEO_FPS,
+                        help="FPS of saved videos (default: %(default)s)")
 
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--test_num", type=int, default=50,
                         help="Number of test episodes per task")
 
     args = parser.parse_args()
+    if not isfinite(args.video_fps) or args.video_fps <= 0:
+        parser.error("--video_fps must be a finite positive number")
     vla_root = Path(launch_root, args.vla_root)
     model_base = Path(launch_root, args.model_base_path) if args.model_base_path else vla_root
 

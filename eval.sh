@@ -45,6 +45,9 @@ fi
 if [ "${DISABLE_RT_DENOISER:-0}" = 1 ]; then
     bridge_args+=(--disable_rt_denoiser)
 fi
+if [ -n "${VIDEO_FPS:-}" ]; then
+    bridge_args+=(--video_fps "$VIDEO_FPS")
+fi
 
 # ===== Task list (commented-out tasks are skipped) =====
 TASKS=(

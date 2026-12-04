@@ -29,6 +29,10 @@ ROBOTWIN_ROOT=/path/to/RoboTwin python -u eval_vla_bridge.py \
   --checkpoint_path /path/to/checkpoint.pt --task_names adjust_bottle --test_num 1
 ```
 
+Set `--video_fps 20` for the bridge or `VIDEO_FPS=20` for `eval.sh` to play
+saved videos at 20 frames per second. The default is 10 FPS. This setting
+changes playback speed. Frames are still captured at the action boundaries.
+
 If SAPIEN reports `OIDN Error: unsupported device type: CUDA`, add
 `--disable_rt_denoiser` to the bridge command or set `DISABLE_RT_DENOISER=1`
 when running `eval.sh`. Camera rendering continues with ray tracing.
