@@ -3,5 +3,7 @@
 /outputs/
 /swanlog/
 /log/
-/eval_result
+/eval_result_robotwin
+/eval
 __pycache__/
+

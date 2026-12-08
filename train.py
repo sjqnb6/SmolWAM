@@ -13,7 +13,6 @@ from torch.optim.lr_scheduler import CosineAnnealingLR
 
 from dataloader.dataset import collate_fn, create_dataset
 from utils.train_utils import count_parameters
-from models.model_runner import ModelFactory, VLAWrapper
 
 
 logging.basicConfig(
@@ -90,109 +89,18 @@ def start_swanlab(config, timestamp, dataset, batches_per_epoch):
     )
 
 
-if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description="VLA Training Script (DINOv3) - two-stage LR version")
-    parser.add_argument("--config", type=str, default="./configs/robotwin_all.yaml",
-                        help="Path to config file")
-    parser.add_argument("--transport_slots", type=int, default=None,
-                        help="Override model.future_feat.transport_slots (0: baseline, positive: patch transport)")
-    parser.add_argument("--norm_stats_path", type=str, default=None,
-                        help="Override the dataset's prepared statistics path")
-    parser.add_argument("--save_dir", type=str, default="./checkpoints_vla",
-                        help="Directory to save checkpoints")
-    parser.add_argument("--resume", type=str, default=None,
-                        help="Path to checkpoint to resume training from after an interruption "
-                             "(restores model + optimizer + scheduler + epoch, continues the "
-                             "lr schedule saved in the checkpoint)")
-    parser.add_argument("--init_from", type=str,
-                        default=None,
-                        help="Path to checkpoint to initialize model weights from "
-                             "Only model weights "
-                             "are loaded; optimizer and lr scheduler start fresh from --config. "
-                             "Mutually exclusive with --resume.")
-    args = parser.parse_args()
+def build_model(config, train_dataset, device, dtype, norm_stats_path):
+    if config.model.get('architecture') == 'reference_feedback':
+        from models.reference_feedback import ReferenceFeedbackPolicy
 
-    if args.resume and args.init_from:
-        raise ValueError("--resume and --init_from are mutually exclusive: "
-                         "--resume continues an interrupted run (inherits its lr schedule), "
-                         "--init_from starts a new stage with a fresh lr schedule.")
+        config.dataset.task_names = list(train_dataset.task_names.values())
+        model = ReferenceFeedbackPolicy(config).to(device)
+        count_parameters(model, model_name="Reference Feedback Policy")
+        return model, model
 
-    # =========================================================================
-    # 1. Environment / Config
-    # =========================================================================
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    dtype = torch.bfloat16 if torch.cuda.is_bf16_supported() else torch.float32
-    logger.info(f"Using device: {device}, Precision: {dtype}")
+    from models.model_runner import ModelFactory, VLAWrapper
 
-    config = load_config(args.config)
     is_libero = config.dataset.get('type') == 'libero'
-    norm_stats_path = args.norm_stats_path or './utils/stat-500-all.json'
-    if is_libero:
-        if args.norm_stats_path is not None:
-            config.dataset.norm_stats_path = args.norm_stats_path
-        norm_stats_path = os.path.expanduser(config.dataset.norm_stats_path)
-    if args.transport_slots is not None:
-        config.model.future_feat.transport_slots = args.transport_slots
-    eval_enabled = is_libero and config.get('evaluation', {}).get('enabled', False)
-    if eval_enabled:
-        from utils.async_libero_eval import AsyncLiberoEvaluator
-        from utils.eval_libero import validate_settings
-
-        validate_settings(config)
-    tracking = config.get('swanlab', {})
-    log_every_n_steps = tracking.get('log_every_n_steps', 20)
-    if tracking.get('enabled', False) and tracking.get('mode') != 'disabled':
-        if type(log_every_n_steps) is not int or log_every_n_steps < 1:
-            raise ValueError('swanlab.log_every_n_steps must be a positive integer')
-
-    # Training hyperparameters
-    epochs = config.training.epochs
-    grad_accum_steps = config.training.grad_accum_steps
-    save_interval_epoch = config.training.save_interval_epoch
-    batch_size = config.training.batch_size
-    grad_clip_norm = config.training.grad_clip_norm
-    lr = config.training.learning_rate
-    lr_min = config.training.lr_min
-
-    if lr_min > lr:
-        logger.warning(f"lr_min ({lr_min}) > learning_rate ({lr}): "
-                       f"CosineAnnealingLR will RAISE the lr towards lr_min instead of decaying. "
-                       f"Check your config.")
-
-    logger.info(f"Epochs: {epochs} | Batch: {batch_size} | "
-                f"grad_accum: {grad_accum_steps} | save_every: {save_interval_epoch} ep")
-    logger.info(f"LR schedule: CosineAnnealingLR {lr:.2e} -> {lr_min:.2e}")
-    logger.info(f"DINOv3 feat_layers: {list(config.model.vision_encoder.feat_layers)} | "
-                f"include_cls_register: {config.model.vision_encoder.include_cls_register}")
-    logger.info(f"Vel-Weight: {'ENABLED' if config.training.use_vel_weight else 'DISABLED'}")
-
-    # =========================================================================
-    # 2. Dataset / DataLoader
-    # =========================================================================
-    train_dataset = create_dataset(config, val=False)
-
-    train_dataloader = DataLoader(
-        train_dataset,
-        batch_size=batch_size,
-        shuffle=True,
-        num_workers=config.system.num_workers,
-        pin_memory=config.system.pin_memory,
-        collate_fn=collate_fn,
-        drop_last=True,
-        persistent_workers=is_libero and config.system.num_workers > 0,
-    )
-    logger.info(f"Dataset Size: {len(train_dataset)} | Batches per Epoch: {len(train_dataloader)}")
-    schedule_steps_per_epoch = len(train_dataloader)
-    if is_libero:
-        schedule_steps_per_epoch //= grad_accum_steps
-        if schedule_steps_per_epoch == 0:
-            raise ValueError("LIBERO needs at least one complete optimizer update per epoch")
-        logger.info("LIBERO optimizer updates: %d per epoch, %d total",
-                    schedule_steps_per_epoch, epochs * schedule_steps_per_epoch)
-
-    # =========================================================================
-    # 3. Model
-    # =========================================================================
     logger.info(">>> Initializing VLA (DINOv3)")
 
     vision_encoder, dino_hidden_size, num_register_tokens, patch_size = ModelFactory.create_vision_encoder(
@@ -247,6 +155,123 @@ if __name__ == "__main__":
         future_feat_target_layer=ff_cfg.get('target_layer', -1) if ff_cfg else -1,
         norm_stats_key='libero' if is_libero else 'robotwin2',
     )
+    return action_model, model
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description="Train a robot manipulation policy")
+    parser.add_argument("--config", type=str, default="./configs/robotwin_all.yaml",
+                        help="Path to config file")
+    parser.add_argument("--transport_slots", type=int, default=None,
+                        help="Override model.future_feat.transport_slots (0: baseline, positive: patch transport)")
+    parser.add_argument("--norm_stats_path", type=str, default=None,
+                        help="Override the dataset's prepared statistics path")
+    parser.add_argument("--save_dir", type=str, default="./checkpoints_vla",
+                        help="Directory to save checkpoints")
+    parser.add_argument("--resume", type=str, default=None,
+                        help="Path to checkpoint to resume training from after an interruption "
+                             "(restores model + optimizer + scheduler + epoch, continues the "
+                             "lr schedule saved in the checkpoint)")
+    parser.add_argument("--init_from", type=str,
+                        default=None,
+                        help="Path to checkpoint to initialize model weights from "
+                             "Only model weights "
+                             "are loaded; optimizer and lr scheduler start fresh from --config. "
+                             "Mutually exclusive with --resume.")
+    args = parser.parse_args()
+
+    if args.resume and args.init_from:
+        raise ValueError("--resume and --init_from are mutually exclusive: "
+                         "--resume continues an interrupted run (inherits its lr schedule), "
+                         "--init_from starts a new stage with a fresh lr schedule.")
+
+    # =========================================================================
+    # 1. Environment / Config
+    # =========================================================================
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    config = load_config(args.config)
+    is_libero = config.dataset.get('type') == 'libero'
+    is_reference_feedback = config.model.get('architecture') == 'reference_feedback'
+    if is_reference_feedback and not is_libero:
+        parser.error('Reference feedback requires the LIBERO dataset')
+    if is_reference_feedback and (args.transport_slots is not None or args.norm_stats_path is not None):
+        parser.error('Reference feedback uses physical state units and has no patch transport branch')
+    use_bf16 = not is_reference_feedback and device.type == 'cuda' and torch.cuda.is_bf16_supported()
+    dtype = torch.bfloat16 if use_bf16 else torch.float32
+    logger.info(f"Using device: {device}, Precision: {dtype}")
+
+    if 'seed' in config.training:
+        torch.manual_seed(config.training.seed)
+    norm_stats_path = args.norm_stats_path or './utils/stat-500-all.json'
+    if is_libero and not is_reference_feedback:
+        if args.norm_stats_path is not None:
+            config.dataset.norm_stats_path = args.norm_stats_path
+        norm_stats_path = os.path.expanduser(config.dataset.norm_stats_path)
+    if args.transport_slots is not None:
+        config.model.future_feat.transport_slots = args.transport_slots
+    eval_enabled = is_libero and config.get('evaluation', {}).get('enabled', False)
+    if eval_enabled:
+        from utils.async_libero_eval import AsyncLiberoEvaluator
+        from utils.eval_libero import validate_settings
+
+        validate_settings(config)
+    tracking = config.get('swanlab', {})
+    log_every_n_steps = tracking.get('log_every_n_steps', 20)
+    if tracking.get('enabled', False) and tracking.get('mode') != 'disabled':
+        if type(log_every_n_steps) is not int or log_every_n_steps < 1:
+            raise ValueError('swanlab.log_every_n_steps must be a positive integer')
+
+    # Training hyperparameters
+    epochs = config.training.epochs
+    grad_accum_steps = config.training.grad_accum_steps
+    save_interval_epoch = config.training.save_interval_epoch
+    batch_size = config.training.batch_size
+    grad_clip_norm = config.training.grad_clip_norm
+    lr = config.training.learning_rate
+    lr_min = config.training.lr_min
+
+    if lr_min > lr:
+        logger.warning(f"lr_min ({lr_min}) > learning_rate ({lr}): "
+                       f"CosineAnnealingLR will RAISE the lr towards lr_min instead of decaying. "
+                       f"Check your config.")
+
+    logger.info(f"Epochs: {epochs} | Batch: {batch_size} | "
+                f"grad_accum: {grad_accum_steps} | save_every: {save_interval_epoch} ep")
+    logger.info(f"LR schedule: CosineAnnealingLR {lr:.2e} -> {lr_min:.2e}")
+    use_future_feat = config.model.get('future_feat', {}).get('enabled', False)
+    if not is_reference_feedback:
+        logger.info(f"DINOv3 feat_layers: {list(config.model.vision_encoder.feat_layers)} | "
+                    f"include_cls_register: {config.model.vision_encoder.include_cls_register}")
+        logger.info(f"Vel-Weight: {'ENABLED' if config.training.use_vel_weight else 'DISABLED'}")
+
+    # =========================================================================
+    # 2. Dataset / DataLoader
+    # =========================================================================
+    train_dataset = create_dataset(config, val=False)
+
+    train_dataloader = DataLoader(
+        train_dataset,
+        batch_size=batch_size,
+        shuffle=True,
+        num_workers=config.system.num_workers,
+        pin_memory=config.system.pin_memory,
+        collate_fn=collate_fn,
+        drop_last=True,
+        persistent_workers=is_libero and config.system.num_workers > 0,
+    )
+    logger.info(f"Dataset Size: {len(train_dataset)} | Batches per Epoch: {len(train_dataloader)}")
+    schedule_steps_per_epoch = len(train_dataloader)
+    if is_libero:
+        schedule_steps_per_epoch //= grad_accum_steps
+        if schedule_steps_per_epoch == 0:
+            raise ValueError("LIBERO needs at least one complete optimizer update per epoch")
+        logger.info("LIBERO optimizer updates: %d per epoch, %d total",
+                    schedule_steps_per_epoch, epochs * schedule_steps_per_epoch)
+
+    # =========================================================================
+    # 3. Model
+    # =========================================================================
+    action_model, model = build_model(config, train_dataset, device, dtype, norm_stats_path)
 
     # =========================================================================
     # 4. Optimizer / Scheduler
@@ -279,6 +304,8 @@ if __name__ == "__main__":
         logger.info(f">>> Initializing weights from {args.init_from} "
                     f"(fresh optimizer + lr schedule from config)")
         ckpt = torch.load(args.init_from, map_location='cpu', weights_only=False)
+        if is_reference_feedback and ckpt.get('task_names') != list(config.dataset.task_names):
+            raise ValueError('Checkpoint task names differ from the training dataset')
 
         msg = action_model.load_state_dict(ckpt['model_state_dict'], strict=True)
         logger.info(f"Model loaded (init_from epoch={ckpt.get('epoch', '?')}). "
@@ -291,6 +318,8 @@ if __name__ == "__main__":
 
         logger.info(f">>> Resuming from {args.resume}")
         ckpt = torch.load(args.resume, map_location='cpu', weights_only=False)
+        if is_reference_feedback and ckpt.get('task_names') != list(config.dataset.task_names):
+            raise ValueError('Checkpoint task names differ from the training dataset')
 
         msg = action_model.load_state_dict(ckpt['model_state_dict'], strict=True)
         logger.info(f"Model loaded. missing={len(msg.missing_keys)}, unexpected={len(msg.unexpected_keys)}")
@@ -341,7 +370,7 @@ if __name__ == "__main__":
             start_time = time.time()
 
             for step, batch in enumerate(train_dataloader):
-                with torch.amp.autocast('cuda', dtype=dtype):
+                with torch.amp.autocast('cuda', dtype=dtype, enabled=use_bf16):
                     loss, info_dic = model(batch)
                     loss = loss / grad_accum_steps
 
@@ -391,6 +420,8 @@ if __name__ == "__main__":
                     )
                     if use_future_feat:
                         log_msg += f"FutureFeat: {info_dic.get('loss_future_feat', 0.0):.4f} "
+                    if is_reference_feedback:
+                        log_msg += f"Reference: {info_dic['loss_reference']:.4f} "
                     logger.info(log_msg)
 
             avg_loss = epoch_loss / len(train_dataloader)
@@ -412,6 +443,8 @@ if __name__ == "__main__":
                     'scheduler_state_dict': scheduler.state_dict(),
                     'loss': avg_loss,
                 }
+                if is_reference_feedback:
+                    save_dict['task_names'] = list(config.dataset.task_names)
                 torch.save(save_dict, ckpt_path)
                 logger.info(f"Saved checkpoint to {ckpt_path}")
             if evaluator is not None:

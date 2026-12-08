@@ -120,6 +120,27 @@ For cloud logging, install `swanlab>=0.10.0`, run `swanlab login`, and use `mode
 
 **Please refer to [README_EVAL.md](README_EVAL.md) for detailed evaluation instructions**.
 
+## Reference Feedback Policy on LIBERO
+
+The reference feedback policy is an experimental architecture for known LIBERO tasks.
+A shared CNN and task embedding produce four relative end-effector waypoints, nominal
+motion, diagonal feedback gains, and gripper logits in one forward pass. During the
+next six simulator steps, the controller measures the end-effector pose at each step
+and adds a correction to the nominal motion before sending the OSC_POSE command.
+Training uses the recorded end-effector poses and robot actions from the dual-view
+LeRobot dataset. The training run saves the task vocabulary in its config and checkpoint.
+
+Set `dataset.dataset_dir` in [the model config](configs/libero_reference_feedback.yaml)
+and train and evaluate with the existing entry points.
+
+```bash
+python train.py --config configs/libero_reference_feedback.yaml --save_dir outputs/reference_feedback
+python eval_libero.py --checkpoint outputs/reference_feedback/sft_*/checkpoint_epoch_15.pt
+```
+
+Set `evaluation.use_state_feedback: false` in a copy of the saved run config and pass it
+with `--config` to evaluate the same weights using their nominal motion alone.
+
 ## Checkpoints
 
 Pre-trained weights on RoboTwin 2.0 (50 tasks) are available on ModelScope:

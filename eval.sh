@@ -30,6 +30,17 @@ NORM_STATS_PATH="${NORM_STATS_PATH:-utils/stat-500-all.json}"
 SEED=0
 TEST_NUM="${TEST_NUM:-5}"
 NUM_WORKERS="${NUM_WORKERS:-2}"             # each worker holds its own GPU memory
+if [ -n "${GPU_IDS:-}" ]; then
+    if [[ ! "$GPU_IDS" =~ ^[0-9]+(,[0-9]+)*$ ]]; then
+        echo "GPU_IDS must be a comma-separated list of CUDA GPU indices, such as 0,1" >&2
+        exit 1
+    fi
+    IFS=, read -r -a worker_gpus <<< "$GPU_IDS"
+    if [ "${#worker_gpus[@]}" -ne "$NUM_WORKERS" ]; then
+        echo "GPU_IDS must contain one GPU index per worker (NUM_WORKERS=$NUM_WORKERS)" >&2
+        exit 1
+    fi
+fi
 
 if [ -n "${CHECKPOINT_PATH:-}" ]; then
     bridge_args=(--checkpoint_path "$CHECKPOINT_PATH")
@@ -139,7 +150,13 @@ for ((w = 0; w < NUM_WORKERS; w++)); do
 
     echo "[worker $w] tasks: ${chunk[*]}"
     (
-        ROBOTWIN_ROOT="$ROBOTWIN_ROOT" "$PYTHON" "$BRIDGE_SCRIPT" \
+        set -o pipefail
+        : > "$LOG_DIR/worker_$w.log"
+        if [ -n "${GPU_IDS:-}" ]; then
+            export CUDA_VISIBLE_DEVICES="${worker_gpus[w]}"
+            echo "[worker $w] CUDA_VISIBLE_DEVICES=$CUDA_VISIBLE_DEVICES" >> "$LOG_DIR/worker_$w.log"
+        fi
+        ROBOTWIN_ROOT="$ROBOTWIN_ROOT" "$PYTHON" -u "$BRIDGE_SCRIPT" \
             --task_names "${chunk[@]}" \
             --task_config "$TASK_CONFIG" \
             --instruction_type "$INSTRUCTION_TYPE" \
@@ -150,8 +167,9 @@ for ((w = 0; w < NUM_WORKERS; w++)); do
             --result_json "$RESULT_DIR/worker_$w.json" \
             --video_quota_dir "$VIDEO_QUOTA_DIR" \
             --seed "$SEED" \
-            --test_num "$TEST_NUM" \
-            > "$LOG_DIR/worker_$w.log" 2>&1
+            --test_num "$TEST_NUM" 2>&1 |
+            tee -a "$LOG_DIR/worker_$w.log" |
+            sed -un "s/^\\[Progress\\] /[worker $w] /p"
     ) &
     pids+=($!)
     worker_ids+=($w)
@@ -172,7 +190,8 @@ rm -rf -- "$VIDEO_QUOTA_DIR"
 "$PYTHON" - "$RESULT_DIR" <<'EOF'
 import glob, json, os, sys
 
-files = sorted(glob.glob(os.path.join(sys.argv[1], "worker_*.json")))
+files = sorted(fp for fp in glob.glob(os.path.join(sys.argv[1], "worker_*.json"))
+               if not fp.endswith("_status.json"))
 results = []
 for fp in files:
     with open(fp) as f:

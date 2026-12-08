@@ -23,11 +23,12 @@ class LiberoLeRobotDataset(Dataset):
 
         self.image_size = tuple(config.dataset.image_size)  # (W, H)
         self.action_chunk_size = config.common.action_chunk_size
-        self.use_future_feat = config.model.future_feat.enabled
+        self.reference_feedback = config.model.get('architecture') == 'reference_feedback'
+        self.use_future_feat = config.model.get('future_feat', {}).get('enabled', False)
         self.future_offset = config.dataset.get('future_frame_offset')
         if self.future_offset is None:
             self.future_offset = self.action_chunk_size
-        self.stats_path = Path(config.dataset.norm_stats_path).expanduser()
+        self.stats_path = None if self.reference_feedback else Path(config.dataset.norm_stats_path).expanduser()
         self.decoders = OrderedDict()
 
         with (self.root / 'meta/info.json').open() as f:
@@ -68,10 +69,11 @@ class LiberoLeRobotDataset(Dataset):
         tasks = pq.read_table(self.root / 'meta/tasks.parquet', columns=['task_index', 'task'])
         task_names = dict(zip(tasks['task_index'].to_pylist(), tasks['task'].to_pylist()))
         self.task_names = {int(task): task_names[task] for task in sorted(set(self.episode_tasks))}
+        self.task_indices = {task: index for index, task in enumerate(self.task_names)}
 
         self.actions = self._read_vectors(table['action'], config.common.action_dim)
         self.states = self._read_vectors(table['observation.state'], config.common.state_dim)
-        last_offset = self.action_chunk_size - 1
+        last_offset = self.action_chunk_size if self.reference_feedback else self.action_chunk_size - 1
         if self.use_future_feat:
             last_offset = max(last_offset, self.future_offset)
         self.sample_ends = np.cumsum(np.maximum(0, lengths - last_offset))
@@ -79,7 +81,7 @@ class LiberoLeRobotDataset(Dataset):
             raise ValueError("No LIBERO episode is long enough for the configured prediction horizon")
 
         self.task_conditions = None
-        if load_task_conditions:
+        if load_task_conditions and not self.reference_feedback:
             if not self.stats_path.is_file():
                 raise FileNotFoundError(
                     f"Missing {self.stats_path}. Run python -m utils.prepare_libero with the training config first."
@@ -162,4 +164,7 @@ class LiberoLeRobotDataset(Dataset):
             sample['future_pixel_values'] = images[1]
         if self.task_conditions is not None:
             sample['task_cond'] = self.task_conditions[self.episode_tasks[episode_idx]]
+        if self.reference_feedback:
+            sample['state_sequence'] = self.states[start:start + self.action_chunk_size + 1]
+            sample['task_id'] = torch.tensor(self.task_indices[self.episode_tasks[episode_idx]], dtype=torch.long)
         return sample

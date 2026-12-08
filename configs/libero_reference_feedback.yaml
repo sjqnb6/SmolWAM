@@ -1,0 +1,47 @@
+common:
+  action_dim: 7
+  state_dim: 8
+  action_chunk_size: 12
+
+dataset:
+  type: libero
+  dataset_dir: /data/sjq/workspace/lerobot/data/libero_all
+  camera_names: [observation.images.image, observation.images.wrist_image]
+  image_size: [128, 128]
+
+model:
+  architecture: reference_feedback
+  hidden_size: 192
+  waypoint_stride: 3
+
+training:
+  seed: 42
+  batch_size: 64
+  grad_accum_steps: 2
+  epochs: 15
+  save_interval_epoch: 1
+  learning_rate: 3e-4
+  lr_min: 3e-5
+  weight_decay: 1e-2
+  betas: [0.9, 0.99]
+  grad_clip_norm: 1.0
+  reference_loss_weight: 0.5
+
+evaluation:
+  enabled: false
+  every_n_epochs: 1
+  episodes_per_suite: {spatial: 20, object: 20, goal: 20, long: 20}
+  max_steps: {spatial: 400, object: 400, goal: 400, long: 600}
+  execution_horizon: 6
+  use_state_feedback: true
+  render_size: 256
+  seed: 42
+  python: null
+  device: cpu
+  renderer: osmesa
+  cpu_threads: 4
+  timeout_seconds: 14400
+
+system:
+  num_workers: 8
+  pin_memory: true

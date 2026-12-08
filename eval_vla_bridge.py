@@ -5,10 +5,13 @@ import sys
 import os
 import subprocess
 import fcntl
+from collections import Counter
 from contextlib import nullcontext
 from math import isfinite
 from pathlib import Path
+from statistics import mean
 from tempfile import TemporaryDirectory
+from time import perf_counter
 import matplotlib.pyplot as plt
 
 launch_root = Path.cwd()
@@ -93,6 +96,7 @@ def main(usr_args):
 
     policy_name = 'test_policy'
     instruction_type = usr_args["instruction_type"]
+    report_progress(task_name, 0, 0, usr_args["test_num"], usr_args.get("status_path"))
     video_dir = None
     video_size = None
 
@@ -195,7 +199,8 @@ def main(usr_args):
     if hasattr(model, "set_task"):
         model.set_task(task_name)
 
-    st_seed, suc_num = eval_policy(task_name,
+    evaluation_start = perf_counter()
+    episodes, skipped = eval_policy(task_name,
                                    TASK_ENV,
                                    args,
                                    model,
@@ -205,15 +210,50 @@ def main(usr_args):
                                    video_dir=video_dir,
                                    video_quota_dir=usr_args["video_quota_dir"],
                                    video_fps=usr_args["video_fps"],
+                                   status_path=usr_args.get("status_path"),
                                    instruction_type=instruction_type)
 
-    file_path = save_dir / "result.txt"
-    with open(file_path, "w") as f:
-        f.write(f"Timestamp: {current_time}\n\n")
-        f.write(f"Instruction Type: {instruction_type}\n\n")
-        f.write(f"Success Rate: {suc_num / usr_args['test_num']}\n")
+    return write_task_result(save_dir / "result.txt", usr_args, current_time, st_seed,
+                             episodes, skipped, perf_counter() - evaluation_start)
 
-    return suc_num
+
+def write_task_result(path, args, timestamp, start_seed, episodes, skipped, elapsed):
+    successful = [episode for episode in episodes if episode["success"]]
+    failed = [episode for episode in episodes if not episode["success"]]
+    skipped_total = sum(skipped.values())
+    with path.open("w", encoding="utf-8") as result:
+        result.write(
+            f"Timestamp: {timestamp}\n"
+            f"Task: {args['task_name']}\n"
+            f"Task Config: {args['task_config']}\n"
+            f"Checkpoint: {args['checkpoint_path']}\n"
+            f"Instruction Type: {args['instruction_type']}\n"
+            f"Start Seed: {start_seed}\n\n"
+            f"Success Rate: {len(successful) / len(episodes)}\n"
+            f"Episodes Requested: {args['test_num']}\n"
+            f"Episodes Evaluated: {len(episodes)}\n"
+            f"Successful Episodes: {len(successful)}\n"
+            f"Failed Episodes: {len(failed)}\n"
+            f"Seeds Attempted: {len(episodes) + skipped_total}\n"
+            f"Seeds Skipped: {skipped_total}\n"
+            f"  Unstable Scene: {skipped['unstable']}\n"
+            f"  Expert Error: {skipped['expert_error']}\n"
+            f"  Expert Did Not Succeed: {skipped['expert_unsuccessful']}\n"
+            f"Evaluation Wall Time Including Expert Screening (s): {elapsed:.3f}\n"
+            f"Mean Rollout Wall Time (s): {mean(ep['seconds'] for ep in episodes):.3f}\n"
+        )
+        for label, group in (("All", episodes), ("Successful", successful), ("Failed", failed)):
+            average = f"{mean(ep['steps'] for ep in group):.2f}" if group else "N/A"
+            result.write(f"Mean Action Steps ({label}): {average}\n")
+
+        result.write("\nEpisode\tSeed\tOutcome\tAction Steps\tStep Limit\tRollout Wall Time (s)\n")
+        for index, episode in enumerate(episodes):
+            outcome = "success" if episode["success"] else "failure"
+            result.write(
+                f"{index}\t{episode['seed']}\t{outcome}\t{episode['steps']}\t"
+                f"{episode['step_limit']}\t{episode['seconds']:.3f}\n"
+            )
+    return len(successful)
 
 
 def visualize_cameras(obs):
@@ -347,6 +387,20 @@ def run_episode(task_env, model, instruction, video_size, video_dir, video_quota
         return success
 
 
+def write_worker_json(path, data):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = path.with_suffix(".tmp")
+    temporary.write_text(json.dumps(data, indent=2), encoding="utf-8")
+    temporary.replace(path)
+
+
+def report_progress(task_name, success, done, target, status_path):
+    rate = f"{success / done:.1%}" if done else "pending"
+    print(f"[Progress] {task_name} | episodes {done}/{target} | successes {success} | {rate}")
+    if status_path is not None:
+        write_worker_json(status_path, {"task_name": task_name, "suc": success, "done": done, "target": target})
+
+
 def eval_policy(task_name,
                 TASK_ENV,
                 args,
@@ -357,7 +411,8 @@ def eval_policy(task_name,
                 instruction_type=None,
                 video_dir=None,
                 video_quota_dir=None,
-                video_fps=DEFAULT_VIDEO_FPS):
+                video_fps=DEFAULT_VIDEO_FPS,
+                status_path=None):
     print(f"\033[34mTask Name: {args['task_name']}\033[0m")
 
     expert_check = True
@@ -366,7 +421,8 @@ def eval_policy(task_name,
 
     now_id = 0
     succ_seed = 0
-    suc_test_seed_list = []
+    episodes = []
+    skipped = Counter()
 
     now_seed = st_seed
     clear_cache_freq = args["clear_cache_freq"]
@@ -382,6 +438,7 @@ def eval_policy(task_name,
                 episode_info = TASK_ENV.play_once()
                 TASK_ENV.close_env()
             except UnStableError as e:
+                skipped["unstable"] += 1
                 print(" -------------")
                 print("Error: ", e)
                 print(" -------------")
@@ -390,6 +447,7 @@ def eval_policy(task_name,
                 args["render_freq"] = render_freq
                 continue
             except Exception as e:
+                skipped["expert_error"] += 1
                 print(" -------------")
                 print("Error: ", e)
                 print(" -------------")
@@ -401,8 +459,8 @@ def eval_policy(task_name,
 
         if (not expert_check) or (TASK_ENV.plan_success and TASK_ENV.check_success()):
             succ_seed += 1
-            suc_test_seed_list.append(now_seed)
         else:
+            skipped["expert_unsuccessful"] += 1
             now_seed += 1
             args["render_freq"] = render_freq
             continue
@@ -423,8 +481,16 @@ def eval_policy(task_name,
 
         TASK_ENV.set_instruction(instruction=instruction)
 
+        rollout_start = perf_counter()
         succ = run_episode(TASK_ENV, model, instruction, video_size, episode_video_dir,
                            video_quota_dir, now_seed, video_fps=video_fps)
+        episodes.append({
+            "seed": now_seed,
+            "success": succ,
+            "steps": TASK_ENV.take_action_cnt,
+            "step_limit": TASK_ENV.step_lim,
+            "seconds": perf_counter() - rollout_start,
+        })
 
         if succ:
             TASK_ENV.suc += 1
@@ -439,6 +505,7 @@ def eval_policy(task_name,
             TASK_ENV.viewer.close()
 
         TASK_ENV.test_num += 1
+        report_progress(task_name, TASK_ENV.suc, TASK_ENV.test_num, test_num, status_path)
 
         print(
             f"\033[93m{task_name}\033[0m | \033[94m{args['policy_name']}\033[0m | "
@@ -449,7 +516,7 @@ def eval_policy(task_name,
         )
         now_seed += 1
 
-    return now_seed, TASK_ENV.suc
+    return episodes, skipped
 
 
 def parse_args_and_config():
@@ -485,6 +552,8 @@ def parse_args_and_config():
                         help="Number of test episodes per task")
 
     args = parser.parse_args()
+    if args.test_num < 1:
+        parser.error("--test_num must be a positive integer")
     if not isfinite(args.video_fps) or args.video_fps <= 0:
         parser.error("--video_fps must be a finite positive number")
     vla_root = Path(launch_root, args.vla_root)
@@ -525,6 +594,9 @@ def parse_args_and_config():
 
 if __name__ == "__main__":
     usr_args = parse_args_and_config()
+    result_path = Path(usr_args["result_json"]) if usr_args.get("result_json") else None
+    if result_path is not None:
+        usr_args["status_path"] = result_path.with_name(f"{result_path.stem}_status.json")
     if usr_args["video_quota_dir"] is None:
         video_quota = TemporaryDirectory(prefix="lilawam-video-quota-")
         usr_args["video_quota_dir"] = Path(video_quota.name)
@@ -544,6 +616,9 @@ if __name__ == "__main__":
             "test_num": usr_args["test_num"],
             "success_rate": suc_num / usr_args["test_num"],
         })
+        if result_path is not None:
+            write_worker_json(result_path, {"results": results})
+            usr_args["status_path"].unlink(missing_ok=True)
         # release CUDA cache between tasks to lower the peak memory of this
         # long-running process
         del usr_args["task_name"]
@@ -558,9 +633,3 @@ if __name__ == "__main__":
         print(f"\n>>> Worker Avg Success Rate: {total_suc}/{total_tests} "
               f"({total_suc/total_tests*100:.2f}%) <<<")
     print("=" * 50 + "\n")
-
-    # machine-readable results for the caller (eval.sh in the VLA project)
-    if usr_args.get("result_json"):
-        os.makedirs(os.path.dirname(usr_args["result_json"]), exist_ok=True)
-        with open(usr_args["result_json"], "w") as f:
-            json.dump({"results": results}, f, indent=2)

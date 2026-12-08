@@ -28,6 +28,8 @@ def collect():
     tasks = {}
     # finished tasks: final per-worker results
     for fp in glob.glob(os.path.join(RESULT_DIR, "worker_*.json")):
+        if fp.endswith("_status.json"):
+            continue
         try:
             with open(fp) as f:
                 for r in json.load(f)["results"]:
@@ -44,6 +46,8 @@ def collect():
         try:
             with open(fp) as f:
                 s = json.load(f)
+            if s["task_name"] in tasks:
+                continue
             tasks[s["task_name"]] = {
                 "state": "running",
                 "suc": s["suc"],

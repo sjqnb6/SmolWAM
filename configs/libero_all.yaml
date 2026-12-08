@@ -61,25 +61,25 @@ swanlab:
   project: LiLa-WAM
   experiment_name: libero-all-dual-view
   tags: [libero, dual-view]
-  log_every_n_steps: 20  # optimizer updates
+  log_every_n_steps: 100  # optimizer updates
   log_epoch: true
 # 
 evaluation:
   enabled: true
   every_n_epochs: 1
   # Total rollouts per suite, distributed across its tasks. Set 0 to skip a suite.
-  episodes_per_suite: {spatial: 20, object: 20, goal: 20, long: 20}
-  max_steps: {spatial: 400, object: 400, goal: 400, long: 600}
+  episodes_per_suite: {long: 100}
+  max_steps: {spatial: 300, object: 300, goal: 300, long: 520}
   execution_horizon: 6  # 执行步数
   denoise_steps: 10     # 
   render_size: 256      # 仿真器渲染尺寸
-  seed: 42              # 整轮评测的起始种子，。每条 episode 会用自己的种子生成一串随机数，比如每次重新预测动作块时所用的高斯噪声。初始场景抽样另用一个以 42 初始化的随机数生成器。控制评测初始状态抽样、仿真和动作采样的随机数，方便比较不同 checkpoint，整轮评测共用一个以 42 初始化的初始场景抽样器。
+  seed: 142              # 整轮评测的起始种子，。每条 episode 会用自己的种子生成一串随机数，比如每次重新预测动作块时所用的高斯噪声。初始场景抽样另用一个以 42 初始化的随机数生成器。控制评测初始状态抽样、仿真和动作采样的随机数，方便比较不同 checkpoint，整轮评测共用一个以 42 初始化的初始场景抽样器。
   python: null  # null uses the training Python executable，评测子进程用哪个python
-  device: gpu           # 模型推理用的设备
-  renderer: osmesa      # 仿真图像渲染后端
+  device: cuda:0          # 模型推理用的设备
+  renderer: egl      # 仿真图像渲染后端
   cuda_visible_devices: '0'  # 评测子进程可用python for a separate GPU, set this to its physical index and use cuda:0 with egl
   cpu_threads: 4            # 给评测子进程设置 PyTorch、常见数学库和 OSMesa 的线程数。
-  timeout_seconds: 3600    # 评测子进程的超时时间（秒）
+  timeout_seconds: 14400   # 评测子进程的超时时间（秒）
 
 system:
   num_workers: 8

@@ -1,4 +1,4 @@
-"""Evaluate a LiLa-WAM checkpoint on the standard LIBERO suites."""
+"""Evaluate a manipulation policy checkpoint on the standard LIBERO suites."""
 
 import argparse
 import importlib.util
@@ -6,14 +6,16 @@ import json
 import os
 import random
 import re
+import sys
 import time
+import traceback
+from contextlib import nullcontext
 from pathlib import Path
 
 import numpy as np
 import torch
 from omegaconf import OmegaConf
 
-from models.model_runner import ModelFactory, VLAWrapper
 from utils.libero_images import preprocess_images
 
 
@@ -29,7 +31,15 @@ def validate_settings(config):
         raise ValueError(f"Set an episode budget for at least one of {', '.join(SUITES)}")
     if any(type(count) is not int or count < 0 for count in episodes.values()):
         raise ValueError("evaluation.episodes_per_suite counts must be non-negative integers")
-    for field in ('every_n_epochs', 'cpu_threads', 'render_size', 'denoise_steps', 'execution_horizon'):
+    for suite, ids in settings.get('task_ids', {}).items():
+        if not episodes.get(suite):
+            raise ValueError(f"Task selection requires a positive episode budget for {suite}")
+        if not ids or any(type(i) is not int or not 0 <= i < 10 for i in ids) or len(ids) != len(set(ids)):
+            raise ValueError(f"Set unique task IDs from 0 to 9 for {suite}")
+    positive_fields = ('every_n_epochs', 'cpu_threads', 'render_size', 'execution_horizon')
+    if config.model.get('architecture') != 'reference_feedback':
+        positive_fields += ('denoise_steps',)
+    for field in positive_fields:
         value = settings[field]
         if type(value) is not int or value < 1:
             raise ValueError(f"evaluation.{field} must be a positive integer")
@@ -79,8 +89,22 @@ def task_key(language):
     return re.sub(r'[^a-z0-9]+', ' ', language.lower()).strip()
 
 
+def policy_images(observation, cameras, image_size):
+    # The recorded LIBERO images are rotated by 180 degrees relative to the simulator.
+    rgb = np.stack([observation[key][::-1, ::-1] for key in cameras])
+    return preprocess_images(torch.from_numpy(rgb).permute(0, 3, 1, 2), image_size)
+
+
+def policy_state(observation, quat2axisangle):
+    return np.concatenate((observation['robot0_eef_pos'],
+                           quat2axisangle(observation['robot0_eef_quat'].copy()),
+                           observation['robot0_gripper_qpos']))
+
+
 class LiberoPolicy:
     def __init__(self, config, checkpoint):
+        from models.model_runner import ModelFactory, VLAWrapper
+
         self.device = torch.device(config.evaluation.device)
         if self.device.type == 'cuda':
             torch.cuda.set_device(self.device.index or 0)
@@ -117,13 +141,9 @@ class LiberoPolicy:
 
     @torch.inference_mode()
     def predict(self, observation, task_cond, quat2axisangle):
-        # FastWAM's LIBERO data uses both simulator images rotated by 180 degrees.
-        rgb = np.stack([observation[key][::-1, ::-1] for key in self.cameras])
-        pixels = preprocess_images(torch.from_numpy(rgb).permute(0, 3, 1, 2), self.image_size)
+        pixels = policy_images(observation, self.cameras, self.image_size)
         features = self.wrapper.get_vision_features(pixels.unsqueeze(0))
-        state = np.concatenate((observation['robot0_eef_pos'],
-                                quat2axisangle(observation['robot0_eef_quat'].copy()),
-                                observation['robot0_gripper_qpos']))
+        state = policy_state(observation, quat2axisangle)
         state = torch.as_tensor(state, device=self.device, dtype=self.dtype).reshape(1, 1, -1)
         state = self.wrapper.normalize_state(state)
 
@@ -142,19 +162,65 @@ class LiberoPolicy:
         return np.clip(actions, -1, 1)
 
 
-def run_episode(env, initial_state, predict, max_steps, execution_horizon):
+class ReferenceFeedbackLiberoPolicy:
+    def __init__(self, config, checkpoint):
+        from models.reference_feedback import ReferenceFeedbackPolicy
+
+        self.device = torch.device(config.evaluation.device)
+        self.cameras = [CAMERAS[name] for name in config.dataset.camera_names]
+        self.image_size = tuple(config.dataset.image_size)
+        self.use_feedback = config.evaluation.get('use_state_feedback', True)
+        task_names = list(config.dataset.task_names)
+        if checkpoint.get('task_names', task_names) != task_names:
+            raise ValueError('Checkpoint task names differ from the evaluation config')
+        self.task_conditions = {
+            task_key(name): torch.tensor([index], device=self.device) for index, name in enumerate(task_names)
+        }
+        self.model = ReferenceFeedbackPolicy(config).to(self.device).eval()
+        self.model.load_state_dict(checkpoint['model_state_dict'])
+
+    @torch.inference_mode()
+    def predict(self, observation, task_id, quat2axisangle):
+        images = policy_images(observation, self.cameras, self.image_size).unsqueeze(0).to(self.device)
+        state = torch.as_tensor(policy_state(observation, quat2axisangle), dtype=torch.float32, device=self.device)
+        return self.model.plan(images, state.unsqueeze(0), task_id)
+
+    @torch.inference_mode()
+    def action_from_plan(self, plan, step, observation, quat2axisangle):
+        state = torch.as_tensor(policy_state(observation, quat2axisangle), dtype=torch.float32, device=self.device)
+        motion = self.model.motion(plan, state.reshape(1, 1, -1), slice(step, step + 1),
+                                   use_feedback=self.use_feedback)[0, 0]
+        # Dataset logits encode open. The simulator uses -1 for open and +1 for close.
+        gripper = 1 - 2 * (plan.gripper_logits[:, step] > 0).to(motion.dtype)
+        action = torch.cat((motion, gripper)).cpu().numpy()
+        if not np.isfinite(action).all():
+            raise ValueError('Reference feedback policy predicted non-finite controls')
+        return np.clip(action, -1, 1)
+
+
+def run_episode(env, initial_state, predict, max_steps, execution_horizon, action_from_plan=None, on_step=None):
     env.reset()
     obs = env.set_init_state(initial_state)
     for _ in range(5):
         obs, _, done, _ = env.step([0, 0, 0, 0, 0, 0, -1])
         if done:
+            if on_step is not None:
+                on_step(obs, 0)
             return bool(env.check_success()), 0
     elapsed = 0
+    if on_step is not None:
+        on_step(obs, elapsed)
     while elapsed < max_steps:
-        chunk = predict(obs)[:min(execution_horizon, max_steps - elapsed)]
-        for action in chunk:
+        plan = predict(obs)
+        horizon = min(execution_horizon, max_steps - elapsed)
+        if action_from_plan is None:
+            horizon = min(horizon, len(plan))
+        for step in range(horizon):
+            action = plan[step] if action_from_plan is None else action_from_plan(plan, step, obs)
             obs, _, done, _ = env.step(action)
             elapsed += 1
+            if on_step is not None:
+                on_step(obs, elapsed)
             if done:
                 return bool(env.check_success()), elapsed
     return False, elapsed
@@ -168,7 +234,7 @@ def summarize(trials):
             'steps': steps, 'mean_steps': steps / episodes}
 
 
-def evaluate(config, checkpoint_path, output_path):
+def evaluate(config, checkpoint_path, output_path, local_rollouts=None):
     started = time.monotonic()
     settings = config.evaluation
     configure_simulator(settings, output_path.parent / 'simulator')
@@ -183,7 +249,13 @@ def evaluate(config, checkpoint_path, output_path):
     rng = np.random.default_rng(settings.seed)
     checkpoint = torch.load(checkpoint_path, map_location='cpu', weights_only=True)
     epoch, global_step = checkpoint['epoch'], checkpoint['global_step']
-    policy = LiberoPolicy(config, checkpoint)
+    use_reference_feedback = config.model.get('architecture') == 'reference_feedback'
+    policy_class = ReferenceFeedbackLiberoPolicy if use_reference_feedback else LiberoPolicy
+    policy = policy_class(config, checkpoint)
+    action_from_plan = None
+    if use_reference_feedback:
+        def action_from_plan(plan, step, observation):
+            return policy.action_from_plan(plan, step, observation, quat2axisangle)
     del checkpoint
 
     suites = {}
@@ -195,10 +267,11 @@ def evaluate(config, checkpoint_path, output_path):
         n_tasks = task_suite.get_num_tasks()
         if n_tasks != 10:
             raise ValueError(f"{suite} has {n_tasks} tasks. Install the original LIBERO benchmark for its 10-task suite.")
-        per_task, remainder = divmod(count, n_tasks)
-        extra = set(rng.permutation(n_tasks)[:remainder])
+        task_ids = sorted(settings.get('task_ids', {}).get(suite, range(n_tasks)))
+        per_task, remainder = divmod(count, len(task_ids))
+        extra = set(rng.permutation(task_ids)[:remainder])
         results = []
-        for task_id in range(n_tasks):
+        for task_id in task_ids:
             episodes = per_task + int(task_id in extra)
             if not episodes:
                 continue
@@ -215,14 +288,20 @@ def evaluate(config, checkpoint_path, output_path):
                                      camera_heights=settings.render_size, camera_widths=settings.render_size)
             successes = steps = 0
             try:
-                for index in indices:
+                for episode, index in enumerate(indices, start=1):
                     seed = (settings.seed + trial) % 2**32
                     env.seed(seed)
                     torch.manual_seed(seed)
                     trial += 1
-                    success, duration = run_episode(
-                        env, states[int(index)], lambda obs: policy.predict(obs, task_cond, quat2axisangle),
-                        settings.max_steps[suite], settings.execution_horizon)
+                    max_steps = settings.max_steps[suite]
+                    recording = (local_rollouts.episode(suite, task_id, episode, episodes, max_steps)
+                                 if local_rollouts is not None else nullcontext((None, None)))
+                    with recording as (on_step, finish):
+                        success, duration = run_episode(
+                            env, states[int(index)], lambda obs: policy.predict(obs, task_cond, quat2axisangle),
+                            max_steps, settings.execution_horizon, action_from_plan, on_step=on_step)
+                        if finish is not None:
+                            finish(success)
                     successes += int(success)
                     steps += duration
             finally:
@@ -245,11 +324,24 @@ def main():
     parser.add_argument('--config', required=True)
     parser.add_argument('--checkpoint', required=True)
     parser.add_argument('--output', required=True, type=Path)
+    parser.add_argument('--local-videos-per-outcome', type=int, help=argparse.SUPPRESS)
     args = parser.parse_args()
+    if args.local_videos_per_outcome is not None and args.local_videos_per_outcome < 0:
+        parser.error('Video count must be non-negative')
     config = OmegaConf.load(args.config)
     validate_settings(config)
     args.output.parent.mkdir(parents=True, exist_ok=True)
-    evaluate(config, args.checkpoint, args.output)
+    local_rollouts = None
+    if args.local_videos_per_outcome is not None:
+        from utils.local_libero_rollouts import LocalRollouts
+
+        local_rollouts = LocalRollouts(args.output.parent, args.local_videos_per_outcome)
+    try:
+        evaluate(config, args.checkpoint, args.output, local_rollouts=local_rollouts)
+    except Exception:
+        if local_rollouts is not None:
+            traceback.print_exc(file=sys.stdout)
+        raise
 
 
 if __name__ == '__main__':

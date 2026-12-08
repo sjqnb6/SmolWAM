@@ -54,6 +54,8 @@ Edit the top of `eval.sh` to configure the run:
 - `NUM_WORKERS` — number of parallel worker processes (default 2); tasks are
   distributed round-robin, each worker evaluates its shard sequentially in a
   single process
+- `GPU_IDS` — optional comma-separated CUDA GPU indices, one per worker.
+  Set `GPU_IDS=0,1 NUM_WORKERS=2` to give each worker a separate CUDA GPU.
 - `CKPT_SETTING` / `CHECKPOINT_EP` — legacy checkpoint selection under `checkpoints_vla/`
 - `TEST_NUM` — episodes per task
 - `TASK_CONFIG` / `INSTRUCTION_TYPE` — `demo_clean`/`demo_randomized`,
@@ -67,7 +69,8 @@ Edit the top of `eval.sh` to configure the run:
 - `eval_result/logs/worker_<i>.log` — per-worker logs
 - `eval_result/bridge_results/worker_<i>.json` — machine-readable results
 - `eval_result/<task>/test_policy/<task_config>/<ckpt>/<timestamp>/result.txt`
-  — per-task result. Selected episode videos are saved alongside it when
+  — per-task success rate, counts, expert screening, timing, and per-episode
+  seeds and action steps. Selected episode videos are saved alongside it when
   `eval_video_log` is enabled. All tasks and workers share a limit of two
   successful and two failed videos per run. Filenames include the outcome,
   episode index, and seed.
