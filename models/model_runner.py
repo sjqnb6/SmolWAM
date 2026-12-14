@@ -5,9 +5,26 @@ import json
 from transformers import AutoModel, AutoConfig
 
 from .vla_model_fm import VLAModel, calc_flow_matching_loss
+from .language_conditioning import language_settings
 
 
 logger = logging.getLogger(__name__)
+
+KINOVA_NEW_PROJECTIONS = ('action_proj.', 'output_proj.', 'proprio_proj.')
+
+
+def load_kinova_initial_weights(action_model, weights):
+    """Transfer the shared LIBERO layers and initialize the Kinova projections anew."""
+    reset = KINOVA_NEW_PROJECTIONS
+    removed = ('task_cond_proj.', 'type_emb_task_cond')
+    if not action_model.use_future_feat:
+        removed += ('future_feat_decoder.',)
+    expected_missing = {key for key in action_model.state_dict() if key.startswith(reset)}
+    shared = {key: value for key, value in weights.items() if not key.startswith(reset + removed)}
+    result = action_model.load_state_dict(shared, strict=False)
+    if set(result.missing_keys) != expected_missing or result.unexpected_keys:
+        raise ValueError(f'Incompatible Kinova warm start: {result}')
+    return result
 
 
 class ModelFactory:
@@ -89,9 +106,9 @@ class ModelFactory:
         img_w, img_h = tuple(config.dataset.image_size)
         num_patches = (img_h // patch_size) * (img_w // patch_size)
         transport_slots = ff_cfg.get('transport_slots', 0)
-        if config.dataset.get('type') == 'libero':
+        if config.dataset.get('type') in ('libero', 'kinova'):
             if transport_slots:
-                raise ValueError("LIBERO dual-view training requires the dense future-feature decoder")
+                raise ValueError("Dual-view training requires the dense future-feature decoder")
             num_patches *= len(config.dataset.camera_names)
         transport_layer = 0
         if transport_slots:
@@ -136,6 +153,7 @@ class ModelFactory:
             transport_grid=(img_h // patch_size, img_w // patch_size),
             transport_layer=transport_layer,
             read_transport=ff_cfg.get('read_transport', True),
+            language=language_settings(config),
         )
         return model
 
@@ -160,6 +178,7 @@ class VLAWrapper(nn.Module):
                  train_config=None,
                  future_feat_target_layer=-1,
                  norm_stats_key='robotwin2',
+                 norm_stats=None,
                  ):
         super().__init__()
         self.vision_encoder = vision_encoder
@@ -172,6 +191,7 @@ class VLAWrapper(nn.Module):
 
         self.device = device
         self.dtype = dtype
+        self.norm_input_dtype = torch.float32 if norm_stats_key == 'kinova' else dtype
 
         # Training-related parameters (only used during training)
         self.train_config = train_config
@@ -196,8 +216,10 @@ class VLAWrapper(nn.Module):
         logger.info(f"VLAWrapper initialized. feat_layers={self.feat_layers}, "
                     f"include_cls_register={self.include_cls_register}")
 
-        # Load normalization stats
-        self.load_norm_stats(norm_stats_path, norm_stats_key)
+        if norm_stats is None:
+            self.load_norm_stats(norm_stats_path, norm_stats_key)
+        else:
+            self._register_norm_stats(norm_stats)
 
     def load_norm_stats(self, path, key='robotwin2'):
         """Read JSON and load action / state min/max for normalization"""
@@ -205,7 +227,9 @@ class VLAWrapper(nn.Module):
         with open(path, 'r') as f:
             data = json.load(f)
 
-        stats = data[key]
+        self._register_norm_stats(data[key])
+
+    def _register_norm_stats(self, stats):
         action_stats = stats['action']
         state_stats = stats['state']
 
@@ -289,15 +313,15 @@ class VLAWrapper(nn.Module):
         dino_features_list = self.get_vision_features(pixel_values)
 
         # 2. Action / State preparation
-        x1_raw = batch['action_sequence'].to(self.device, self.dtype)
-        qpos_raw = batch['state'].to(self.device, self.dtype)
+        x1_raw = batch['action_sequence'].to(self.device, self.norm_input_dtype)
+        qpos_raw = batch['state'].to(self.device, self.norm_input_dtype)
 
         if qpos_raw.dim() == 2:
             qpos_raw = qpos_raw.unsqueeze(1)
 
         # 3. Normalize
-        x1 = self.normalize_action(x1_raw)
-        qpos = self.normalize_state(qpos_raw)
+        x1 = self.normalize_action(x1_raw).to(self.dtype)
+        qpos = self.normalize_state(qpos_raw).to(self.dtype)
         # Align state sequence with proprio_len (history_len=1 when state_indices=[0], qpos_history=qpos)
         qpos_history = qpos
 
@@ -305,6 +329,10 @@ class VLAWrapper(nn.Module):
         task_cond = None
         if batch.get('task_cond') is not None:
             task_cond = batch['task_cond'].to(self.device, self.dtype)
+        language_tokens = language_mask = None
+        if self.action_model.language_conditioner is not None:
+            language_tokens = batch['language_tokens'].to(self.device, self.dtype)
+            language_mask = batch['language_mask'].to(self.device)
 
         # 4b. Future feature target (future-frame patch features from the frozen DINO)
         future_feat_target = None
@@ -318,6 +346,8 @@ class VLAWrapper(nn.Module):
             dino_features_list=dino_features_list,
             qpos_history=qpos_history,
             task_cond=task_cond,
+            language_tokens=language_tokens,
+            language_mask=language_mask,
             time_sampler=self.time_sampler,
             time_mu=self.time_mu,
             time_sigma=self.time_sigma,

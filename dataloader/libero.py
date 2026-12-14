@@ -11,11 +11,12 @@ import torch
 from torch.utils.data import Dataset
 from torchcodec.decoders import VideoDecoder
 
+from models.language_conditioning import InstructionEncoder, language_settings
 from utils.libero_images import preprocess_images
 
 
 class LiberoLeRobotDataset(Dataset):
-    def __init__(self, config, *, load_task_conditions=True):
+    def __init__(self, config, *, load_task_conditions=True, episode_ids=None):
         self.root = Path(config.dataset.dataset_dir).expanduser()
         self.camera_names = list(config.dataset.camera_names)
         if len(self.camera_names) != 2 or len(set(self.camera_names)) != 2:
@@ -28,7 +29,8 @@ class LiberoLeRobotDataset(Dataset):
         self.future_offset = config.dataset.get('future_frame_offset')
         if self.future_offset is None:
             self.future_offset = self.action_chunk_size
-        self.stats_path = None if self.reference_feedback else Path(config.dataset.norm_stats_path).expanduser()
+        stats_path = config.dataset.get('norm_stats_path')
+        self.stats_path = Path(stats_path).expanduser() if stats_path and not self.reference_feedback else None
         self.decoders = OrderedDict()
 
         with (self.root / 'meta/info.json').open() as f:
@@ -58,14 +60,21 @@ class LiberoLeRobotDataset(Dataset):
         if (not np.array_equal(starts, np.r_[0, ends[:-1]]) or ends[-1] != len(table)
                 or np.any(lengths <= 0) or not np.array_equal(indices, np.arange(len(table)))):
             raise ValueError("LeRobot episode ranges must cover the data without gaps or overlap")
-        episode_ids = [episode['episode_index'] for episode in self.episode_metadata]
-        if not np.array_equal(table['episode_index'].to_numpy(), np.repeat(episode_ids, lengths)):
+        all_episode_ids = [episode['episode_index'] for episode in self.episode_metadata]
+        if not np.array_equal(table['episode_index'].to_numpy(), np.repeat(all_episode_ids, lengths)):
             raise ValueError("LeRobot data rows do not match their episode ranges")
 
         task_ids = table['task_index'].to_numpy()
         self.episode_tasks = task_ids[starts]
         if not np.array_equal(task_ids, np.repeat(self.episode_tasks, lengths)):
             raise ValueError("Expected one LIBERO task per demonstration")
+        if episode_ids is not None:
+            selected = np.isin(all_episode_ids, list(episode_ids))
+            if not selected.any() or set(episode_ids) - set(all_episode_ids):
+                raise ValueError(f"Invalid episode selection at {self.root}")
+            self.episode_metadata = [episode for episode, keep in zip(self.episode_metadata, selected) if keep]
+            self.episode_tasks = self.episode_tasks[selected]
+            lengths = lengths[selected]
         tasks = pq.read_table(self.root / 'meta/tasks.parquet', columns=['task_index', 'task'])
         task_names = dict(zip(tasks['task_index'].to_pylist(), tasks['task'].to_pylist()))
         self.task_names = {int(task): task_names[task] for task in sorted(set(self.episode_tasks))}
@@ -81,13 +90,18 @@ class LiberoLeRobotDataset(Dataset):
             raise ValueError("No LIBERO episode is long enough for the configured prediction horizon")
 
         self.task_conditions = None
+        self.instruction_features = None
+        language = language_settings(config)
         if load_task_conditions and not self.reference_feedback:
-            if not self.stats_path.is_file():
+            if self.stats_path is None or not self.stats_path.is_file():
                 raise FileNotFoundError(
                     f"Missing {self.stats_path}. Run python -m utils.prepare_libero with the training config first."
                 )
             if config.model.use_task_cond:
                 self.task_conditions = self._load_task_conditions()
+            if language is not None:
+                features, masks = InstructionEncoder(language).encode(list(self.task_names.values()))
+                self.instruction_features = dict(zip(self.task_names, zip(features, masks)))
 
     @staticmethod
     def _read_vectors(column, dimension):
@@ -142,13 +156,17 @@ class LiberoLeRobotDataset(Dataset):
     def __len__(self):
         return int(self.sample_ends[-1])
 
-    def __getitem__(self, index):
+    def sample_location(self, index):
         if not 0 <= index < len(self):
             raise IndexError(index)
         episode_idx = int(self.sample_ends.searchsorted(index, side='right'))
-        episode = self.episode_metadata[episode_idx]
         previous_end = self.sample_ends[episode_idx - 1] if episode_idx else 0
         offset = int(index - previous_end)
+        return episode_idx, offset
+
+    def __getitem__(self, index):
+        episode_idx, offset = self.sample_location(index)
+        episode = self.episode_metadata[episode_idx]
         start = episode['dataset_from_index'] + offset
 
         frame_offsets = [offset]
@@ -164,6 +182,10 @@ class LiberoLeRobotDataset(Dataset):
             sample['future_pixel_values'] = images[1]
         if self.task_conditions is not None:
             sample['task_cond'] = self.task_conditions[self.episode_tasks[episode_idx]]
+        if self.instruction_features is not None:
+            features, mask = self.instruction_features[self.episode_tasks[episode_idx]]
+            sample['language_tokens'] = features
+            sample['language_mask'] = mask
         if self.reference_feedback:
             sample['state_sequence'] = self.states[start:start + self.action_chunk_size + 1]
             sample['task_id'] = torch.tensor(self.task_indices[self.episode_tasks[episode_idx]], dtype=torch.long)

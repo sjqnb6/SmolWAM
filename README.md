@@ -120,6 +120,34 @@ For cloud logging, install `swanlab>=0.10.0`, run `swanlab login`, and use `mode
 
 **Please refer to [README_EVAL.md](README_EVAL.md) for detailed evaluation instructions**.
 
+## Kinova Orange Block Training
+
+From the repository root, train on the v3 dataset in `datasets/block_g`.
+
+```bash
+python train.py --config configs/kinova_block_g.yaml --save_dir outputs/kinova_block_g
+```
+
+The default run uses 50 training episodes, an effective batch of 64 (8 samples per microbatch and 8 accumulation steps), and 4,000 optimizer updates. It freezes DINOv3, loads the shared layers from the local LIBERO checkpoint, and initializes the Kinova action and state projections. The first run uses action supervision with VTT and future-feature supervision disabled.
+
+The loader predicts 12 consecutive actions at 15 Hz. Each joint target is expressed relative to the joint position at the observation frame, in radians. The gripper target uses `0` for open and `1` for closed. The sampler gives quiet windows one third of the ordinary weight, with full weight near gripper transitions, during the approach dwell, and at the end of the hold. Set `dataset.sampling.stationary_weight` to `1.0` for the uniform sampling control. Both use the same episode split and update budget.
+
+The Kinova config enables local SwanLab tracking in `swanlog/kinova_block_g`. It records the loss, gradient norm, learning rates for the shared layers and new projections, epoch timing, and sampling settings. Install `swanlab[dashboard]` in the training environment, then use `python -m swanlab watch ./swanlog/kinova_block_g` with the same interpreter to view the run. For an authenticated cloud run, set `swanlab.mode` to `online`.
+
+Evaluate a saved checkpoint on the 10 held-out demonstrations.
+
+```bash
+python eval_kinova.py --checkpoint outputs/kinova_block_g/sft_TIMESTAMP/checkpoint_epoch_8.pt
+```
+
+Evaluation reports joint MAE in degrees, closure within the first three actions at the demonstrated closing frame, and premature closure on approach windows. The checkpoint contains the training-only normalization statistics. Evaluation reconstructs absolute joint targets using the same observation for all 12 offsets and reports offline metrics from recorded observations.
+
+## LIBERO Language Conditioning
+
+The [language-conditioned LIBERO policy](LIBERO_LANGUAGE.md) feeds frozen MiniLM
+token features into the visual queries and task token of the LiLa-WAM policy.
+The guide specifies the training and inference inputs, outputs, and paired evaluation setup.
+
 ## Reference Feedback Policy on LIBERO
 
 The reference feedback policy is an experimental architecture for known LIBERO tasks.

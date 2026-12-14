@@ -3,11 +3,14 @@ import sys
 import torch
 import logging
 import argparse
+import json
 import time
 from contextlib import nullcontext
 from datetime import datetime
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from omegaconf import OmegaConf
-from torch.utils.data import DataLoader
+from torch.utils.data import DataLoader, WeightedRandomSampler
 from torch.optim import AdamW
 from torch.optim.lr_scheduler import CosineAnnealingLR
 
@@ -57,7 +60,7 @@ def build_train_config_from_yaml(cfg):
     }
 
 
-def start_swanlab(config, timestamp, dataset, batches_per_epoch):
+def start_swanlab(config, timestamp, dataset, batches_per_epoch, *, data_summary=None):
     settings = config.get('swanlab', {})
     mode = settings.get('mode', 'online')
     if not settings.get('enabled', False) or mode == 'disabled':
@@ -85,11 +88,12 @@ def start_swanlab(config, timestamp, dataset, batches_per_epoch):
             'episodes': len(dataset.episode_metadata),
             'frames': len(dataset),
             'batches_per_epoch': batches_per_epoch,
+            **(data_summary or {}),
         },
     )
 
 
-def build_model(config, train_dataset, device, dtype, norm_stats_path):
+def build_model(config, train_dataset, device, dtype, norm_stats_path, *, norm_stats=None):
     if config.model.get('architecture') == 'reference_feedback':
         from models.reference_feedback import ReferenceFeedbackPolicy
 
@@ -101,6 +105,7 @@ def build_model(config, train_dataset, device, dtype, norm_stats_path):
     from models.model_runner import ModelFactory, VLAWrapper
 
     is_libero = config.dataset.get('type') == 'libero'
+    is_kinova = config.dataset.get('type') == 'kinova'
     logger.info(">>> Initializing VLA (DINOv3)")
 
     vision_encoder, dino_hidden_size, num_register_tokens, patch_size = ModelFactory.create_vision_encoder(
@@ -134,7 +139,7 @@ def build_model(config, train_dataset, device, dtype, norm_stats_path):
         patch_size=patch_size,
     )
 
-    action_model.to(device, dtype=dtype)
+    action_model.to(device, dtype=torch.float32 if is_kinova else dtype)
     action_model.train()
 
     count_parameters(action_model, model_name="Action Model (Trainable)")
@@ -153,7 +158,8 @@ def build_model(config, train_dataset, device, dtype, norm_stats_path):
         norm_stats_path=norm_stats_path,
         train_config=train_config_dict,
         future_feat_target_layer=ff_cfg.get('target_layer', -1) if ff_cfg else -1,
-        norm_stats_key='libero' if is_libero else 'robotwin2',
+        norm_stats_key=config.dataset.type if is_libero or is_kinova else 'robotwin2',
+        norm_stats=norm_stats,
     )
     return action_model, model
 
@@ -191,11 +197,18 @@ if __name__ == "__main__":
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     config = load_config(args.config)
     is_libero = config.dataset.get('type') == 'libero'
+    is_kinova = config.dataset.get('type') == 'kinova'
+    use_exact_update_count = is_libero or is_kinova
+    init_from = args.init_from or (config.training.get('init_from') if is_kinova and not args.resume else None)
+    if is_kinova and args.init_from:
+        config.training.init_from = args.init_from
     is_reference_feedback = config.model.get('architecture') == 'reference_feedback'
     if is_reference_feedback and not is_libero:
         parser.error('Reference feedback requires the LIBERO dataset')
     if is_reference_feedback and (args.transport_slots is not None or args.norm_stats_path is not None):
         parser.error('Reference feedback uses physical state units and has no patch transport branch')
+    if is_kinova and args.norm_stats_path is not None:
+        parser.error('Kinova derives normalization from its training split')
     use_bf16 = not is_reference_feedback and device.type == 'cuda' and torch.cuda.is_bf16_supported()
     dtype = torch.bfloat16 if use_bf16 else torch.float32
     logger.info(f"Using device: {device}, Precision: {dtype}")
@@ -248,36 +261,77 @@ if __name__ == "__main__":
     # 2. Dataset / DataLoader
     # =========================================================================
     train_dataset = create_dataset(config, val=False)
+    kinova_norm_stats = None
+    kinova_tracking = None
+    sampler = None
+    sampler_seed = config.training.get('seed', 0)
+    if is_kinova:
+        kinova_norm_stats, weights, quiet, protected = train_dataset.training_inputs(config)
+        steps_per_epoch = config.training.steps_per_epoch
+        if type(steps_per_epoch) is not int or steps_per_epoch < 1:
+            raise ValueError('Kinova training.steps_per_epoch must be a positive integer')
+        sampler = WeightedRandomSampler(
+            weights, steps_per_epoch * batch_size * grad_accum_steps,
+            replacement=True, generator=torch.Generator(),
+        )
+        expected_quiet_share = (quiet - protected) * config.dataset.sampling.stationary_weight / weights.sum().item()
+        kinova_tracking = {
+            'effective_batch_size': batch_size * grad_accum_steps,
+            'optimizer_steps_per_epoch': steps_per_epoch,
+            'total_optimizer_steps': epochs * steps_per_epoch,
+            'sampling': {
+                **OmegaConf.to_container(config.dataset.sampling, resolve=True),
+                'quiet_anchors': quiet,
+                'protected_quiet_anchors': protected,
+                'expected_unprotected_quiet_fraction': expected_quiet_share,
+            },
+        }
+        logger.info("Kinova sampler: %d episodes, %d anchors, %d quiet (%d protected), "
+                    "%.1f%% expected draws from unprotected quiet anchors",
+                    len(train_dataset.episode_ids), len(train_dataset), quiet, protected,
+                    100 * expected_quiet_share)
 
     train_dataloader = DataLoader(
         train_dataset,
         batch_size=batch_size,
-        shuffle=True,
+        shuffle=sampler is None,
+        sampler=sampler,
         num_workers=config.system.num_workers,
         pin_memory=config.system.pin_memory,
         collate_fn=collate_fn,
         drop_last=True,
-        persistent_workers=is_libero and config.system.num_workers > 0,
+        persistent_workers=use_exact_update_count and config.system.num_workers > 0,
     )
     logger.info(f"Dataset Size: {len(train_dataset)} | Batches per Epoch: {len(train_dataloader)}")
     schedule_steps_per_epoch = len(train_dataloader)
-    if is_libero:
+    if use_exact_update_count:
         schedule_steps_per_epoch //= grad_accum_steps
         if schedule_steps_per_epoch == 0:
-            raise ValueError("LIBERO needs at least one complete optimizer update per epoch")
-        logger.info("LIBERO optimizer updates: %d per epoch, %d total",
-                    schedule_steps_per_epoch, epochs * schedule_steps_per_epoch)
+            raise ValueError("Training needs at least one complete optimizer update per epoch")
+        logger.info("Optimizer updates: %d per epoch, %d total | Effective batch size: %d",
+                    schedule_steps_per_epoch, epochs * schedule_steps_per_epoch, batch_size * grad_accum_steps)
 
     # =========================================================================
     # 3. Model
     # =========================================================================
-    action_model, model = build_model(config, train_dataset, device, dtype, norm_stats_path)
+    action_model, model = build_model(
+        config, train_dataset, device, dtype, norm_stats_path, norm_stats=kinova_norm_stats,
+    )
 
     # =========================================================================
     # 4. Optimizer / Scheduler
     # =========================================================================
+    params = action_model.parameters()
+    if is_kinova:
+        from models.model_runner import KINOVA_NEW_PROJECTIONS
+
+        shared, projections = [], []
+        for name, parameter in action_model.named_parameters():
+            group = projections if name.startswith(KINOVA_NEW_PROJECTIONS) else shared
+            group.append(parameter)
+        params = [{'params': shared}, {'params': projections, 'lr': config.training.projection_learning_rate}]
     optimizer = AdamW(
-        action_model.parameters(),
+        params,
         lr=lr,
         betas=tuple(config.training.betas),
         weight_decay=config.training.weight_decay,
@@ -295,22 +349,36 @@ if __name__ == "__main__":
     start_epoch = 0
     global_step = 0
 
-    if args.init_from:
+    if init_from:
         # New training stage (e.g. stage-2 low-lr phase): load ONLY model weights.
         # Optimizer/scheduler stay fresh so the lr schedule restarts from --config.
-        if not os.path.exists(args.init_from):
-            raise FileNotFoundError(f"Init checkpoint not found: {args.init_from}")
+        if not os.path.exists(init_from):
+            raise FileNotFoundError(f"Init checkpoint not found: {init_from}")
 
-        logger.info(f">>> Initializing weights from {args.init_from} "
+        logger.info(f">>> Initializing weights from {init_from} "
                     f"(fresh optimizer + lr schedule from config)")
-        ckpt = torch.load(args.init_from, map_location='cpu', weights_only=False)
+        ckpt = torch.load(init_from, map_location='cpu', weights_only=False, mmap=is_kinova)
         if is_reference_feedback and ckpt.get('task_names') != list(config.dataset.task_names):
             raise ValueError('Checkpoint task names differ from the training dataset')
 
-        msg = action_model.load_state_dict(ckpt['model_state_dict'], strict=True)
+        weights = ckpt['model_state_dict']
+        if is_kinova and 'kinova_norm_stats' not in ckpt:
+            from models.model_runner import load_kinova_initial_weights
+
+            msg = load_kinova_initial_weights(action_model, weights)
+            logger.info("Initialized Kinova projections: %s", ", ".join(msg.missing_keys))
+        elif is_kinova:
+            if ckpt['kinova_norm_stats'] != kinova_norm_stats:
+                raise ValueError('Checkpoint Kinova normalization or training episodes differ from this run')
+            msg = action_model.load_state_dict(weights)
+        elif not is_reference_feedback and action_model.language_conditioner is not None:
+            msg = action_model.load_initial_weights(weights)
+        else:
+            msg = action_model.load_state_dict(weights)
         logger.info(f"Model loaded (init_from epoch={ckpt.get('epoch', '?')}). "
                     f"missing={len(msg.missing_keys)}, unexpected={len(msg.unexpected_keys)}")
         logger.info(f"Starting new stage: lr={lr:.2e} -> {lr_min:.2e}, epochs={epochs}")
+        del ckpt, weights
 
     if args.resume:
         if not os.path.exists(args.resume):
@@ -318,6 +386,8 @@ if __name__ == "__main__":
 
         logger.info(f">>> Resuming from {args.resume}")
         ckpt = torch.load(args.resume, map_location='cpu', weights_only=False)
+        if is_kinova and ckpt.get('kinova_norm_stats') != kinova_norm_stats:
+            raise ValueError('Checkpoint Kinova normalization or training episodes differ from this run')
         if is_reference_feedback and ckpt.get('task_names') != list(config.dataset.task_names):
             raise ValueError('Checkpoint task names differ from the training dataset')
 
@@ -341,11 +411,12 @@ if __name__ == "__main__":
 
         start_epoch = ckpt['epoch']
         updates_done = start_epoch * schedule_steps_per_epoch
-        if not is_libero:
+        if not use_exact_update_count:
             updates_done //= grad_accum_steps
         global_step = ckpt.get('global_step', updates_done)
         logger.info(f"Resumed at epoch={start_epoch}, global_step={global_step}, "
                     f"lr={optimizer.param_groups[0]['lr']:.2e}")
+        del ckpt
 
     # =========================================================================
     # 6. Training Loop
@@ -355,15 +426,24 @@ if __name__ == "__main__":
     os.makedirs(run_save_dir, exist_ok=True)
 
     OmegaConf.save(config, os.path.join(run_save_dir, "config.yaml"))
+    if is_kinova:
+        with (Path(run_save_dir) / 'norm_stats.json').open('w', encoding='utf-8') as f:
+            json.dump({'kinova': kinova_norm_stats}, f, indent=2, allow_nan=False)
     logger.info(f"Checkpoints will be saved to: {run_save_dir}")
 
-    loss_logger = LossLogger(log_dir="log/loss")
+    loss_logger = LossLogger(log_dir=run_save_dir if is_kinova else "log/loss")
 
     first_optimizer_step = global_step + 1
     evaluation = AsyncLiberoEvaluator(config.evaluation, run_save_dir) if eval_enabled else nullcontext()
-    with start_swanlab(config, timestamp, train_dataset, len(train_dataloader)) as swan_run, evaluation as evaluator:
+    tracking_run = start_swanlab(
+        config, timestamp, train_dataset, len(train_dataloader), data_summary=kinova_tracking,
+    )
+    with tracking_run as swan_run, evaluation as evaluator:
         for epoch in range(start_epoch, epochs):
             model.train()
+            if is_kinova:
+                model.vision_encoder.eval()
+                sampler.generator.manual_seed(sampler_seed + epoch)
             epoch_loss = 0.0
             update_loss = update_action_loss = update_future_loss = 0.0
             optimizer.zero_grad()
@@ -386,8 +466,11 @@ if __name__ == "__main__":
                 if (step + 1) % grad_accum_steps != 0:
                     continue
 
-                grad_norm = torch.nn.utils.clip_grad_norm_(action_model.parameters(), max_norm=grad_clip_norm)
+                grad_norm = torch.nn.utils.clip_grad_norm_(
+                    action_model.parameters(), max_norm=grad_clip_norm, error_if_nonfinite=is_kinova,
+                )
                 update_lr = optimizer.param_groups[0]['lr']
+                projection_lr = optimizer.param_groups[1]['lr'] if is_kinova else None
                 optimizer.step()
                 scheduler.step()
                 optimizer.zero_grad()
@@ -407,6 +490,8 @@ if __name__ == "__main__":
                         }
                         if use_future_feat:
                             metrics['train/future_feature_loss'] = update_future_loss / grad_accum_steps
+                        if projection_lr is not None:
+                            metrics['train/projection_learning_rate'] = projection_lr
                         swan_run.log(metrics, step=global_step)
                     update_loss = update_action_loss = update_future_loss = 0.0
 
@@ -415,7 +500,7 @@ if __name__ == "__main__":
                     log_msg = (
                         f"Epoch [{epoch+1}/{epochs}] "
                         f"Step [{step+1}/{len(train_dataloader)}] "
-                        f"Loss: {info_dic['loss_mse'] * grad_accum_steps:.4f} "
+                        f"Loss: {info_dic['loss_mse']:.4f} "
                         f"LR: {current_lr:.2e} "
                     )
                     if use_future_feat:
@@ -445,7 +530,14 @@ if __name__ == "__main__":
                 }
                 if is_reference_feedback:
                     save_dict['task_names'] = list(config.dataset.task_names)
-                torch.save(save_dict, ckpt_path)
+                if is_kinova:
+                    save_dict['kinova_norm_stats'] = kinova_norm_stats
+                    with TemporaryDirectory(dir=run_save_dir) as staging:
+                        partial = Path(staging) / ckpt_name
+                        torch.save(save_dict, partial)
+                        partial.replace(ckpt_path)
+                else:
+                    torch.save(save_dict, ckpt_path)
                 logger.info(f"Saved checkpoint to {ckpt_path}")
             if evaluator is not None:
                 evaluator.submit(epoch + 1, global_step, action_model, ckpt_path)

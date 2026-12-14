@@ -373,6 +373,11 @@ class RobotWinTaskDataset(data.Dataset):
 
 def create_dataset(config: Any, val: bool = False):
     """Build the dataset for the configured training source."""
+    if config.dataset.get('type') == 'kinova':
+        from .kinova import KinovaLeRobotDataset
+
+        return KinovaLeRobotDataset(config, val=val)
+
     if config.dataset.get('type') == 'libero':
         from .libero import LiberoLeRobotDataset
 

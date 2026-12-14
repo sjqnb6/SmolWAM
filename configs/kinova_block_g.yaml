@@ -1,0 +1,76 @@
+common:
+  action_dim: 8
+  state_dim: 8
+  action_chunk_size: 12
+  proprio_len: 1
+
+dataset:
+  type: kinova
+  dataset_dir: ./datasets/block_g
+  camera_names: [observation.images.image, observation.images.wrist_image]
+  image_size: [256, 256]
+  action_scale_quantile: 0.995
+  sampling:
+    stationary_weight: 0.3333333333333333
+    stationary_deg: 0.1
+    protect_gripper_seconds: 1.0
+    near_close_deg: 0.5
+    protect_tail_seconds: 1.0
+
+model:
+  num_registers: 2
+  use_task_cond: false
+  vision_encoder:
+    checkpoint_path: ./dinov3_pretrain/dinov3
+    feat_layers: [-8, -4]
+    include_cls_register: true
+    fusion_mode: concat
+    concat:
+      proj_type: linear
+      pre_norm: true
+      out_dim: null
+  future_feat:
+    enabled: false
+    target_layer: -4
+    num_decoder_layers: 4
+    num_heads: 4
+  action_expert:
+    depth: 12
+    hidden_size: 768
+    num_heads: 8
+    vlm_adapter_num_queries: 64
+    adapter_depth: 4
+
+training:
+  init_from: ./outputs/checkpoints-libero-15epoch/checkpoint_epoch_15.pt
+  seed: 42
+  batch_size: 64
+  grad_accum_steps: 1
+  steps_per_epoch: 500
+  epochs: 12
+  save_interval_epoch: 10
+  time_sampler: logit_normal
+  time_mu: 0.0
+  time_sigma: 1.0
+  learning_rate: 4.0e-5
+  projection_learning_rate: 1.0e-4
+  lr_min: 1.0e-5
+  weight_decay: 1.0e-2
+  betas: [0.9, 0.99]
+  grad_clip_norm: 1.0
+  use_vel_weight: false
+  vel_weight_alpha: 0.2
+  vel_weight_sigma: 0.01
+
+swanlab:
+  enabled: true
+  mode: online
+  project: LiLa-WAM-Kinova
+  tags: [kinova, block_g]
+  log_dir: ./swanlog/kinova_block_g
+  log_every_n_steps: 100
+  log_epoch: true
+
+system:
+  num_workers: 8
+  pin_memory: true

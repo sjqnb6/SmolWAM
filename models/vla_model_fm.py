@@ -4,6 +4,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from .patch_transport import PatchTransport
+from .language_conditioning import LanguageConditioner
 
 
 def get_1d_sincos_pos_embed(embed_dim, length):
@@ -69,7 +70,7 @@ class VisualFeatureAdapter(nn.Module):
         )
         self.transformer_decoder = nn.TransformerDecoder(decoder_layer, num_layers=num_layers)
 
-    def forward(self, features):
+    def forward(self, features, queries=None):
         """
         features: (B, N, feat_dim)
         Returns: (B, num_queries, hidden_dim)
@@ -77,7 +78,7 @@ class VisualFeatureAdapter(nn.Module):
         B = features.shape[0]
         memory = self.input_norm(features)
         memory = self.feature_proj(memory)
-        tgt = self.query_embed.expand(B, -1, -1)
+        tgt = self.query_embed.expand(B, -1, -1) if queries is None else queries
         out = self.transformer_decoder(tgt, memory)
         return out
 
@@ -230,7 +231,7 @@ class DiTBlock(nn.Module):
 
 class VLAModel(nn.Module):
     """
-    VLA model (DINOv3 version, no language input).
+    DINOv3 policy with optional VTT and instruction conditioning.
 
     Architecture:
     1. Action / Proprio / Register / multi-layer DINO tokens are concatenated
@@ -272,6 +273,7 @@ class VLAModel(nn.Module):
                  transport_grid=None,
                  transport_layer=0,
                  read_transport=True,
+                 language=None,
                  ):
         super().__init__()
         self.hidden_dim = hidden_dim
@@ -281,6 +283,10 @@ class VLAModel(nn.Module):
         self.state_inject_start = state_inject_start
         self.num_dino_layers = len(dino_feat_dims)
         self.use_task_cond = task_cond_dim is not None
+        self.language_conditioner = None
+        if language is not None:
+            self.language_conditioner = LanguageConditioner(
+                language.feature_dim, hidden_dim, language.attention_dim, language.num_heads)
 
         self.fusion_mode = fusion_mode
         assert fusion_mode in ("per_layer", "concat"), f"Unknown fusion_mode: {fusion_mode}"
@@ -330,6 +336,7 @@ class VLAModel(nn.Module):
                 nn.GELU(),
                 nn.Linear(hidden_dim, hidden_dim),
             )
+        if self.use_task_cond or self.language_conditioner is not None:
             self.type_emb_task_cond = nn.Parameter(torch.zeros(1, 1, hidden_dim))
             nn.init.normal_(self.type_emb_task_cond, std=0.02)
 
@@ -389,12 +396,62 @@ class VLAModel(nn.Module):
                 num_layers=future_feat_depth,
             )
 
+    def load_initial_weights(self, weights):
+        """Warm-start from a VTT checkpoint or load a matching language checkpoint."""
+        expected = set(self.state_dict())
+        supplied = set(weights)
+        language_keys = {key for key in expected if key.startswith('language_conditioner.')}
+        missing = expected - supplied
+        unexpected = supplied - expected
+        removed_vtt = {key for key in unexpected if key.startswith('task_cond_proj.')}
+        if (not language_keys or missing not in (set(), language_keys)
+                or (unexpected and (self.use_task_cond or unexpected != removed_vtt
+                                    or missing != language_keys))):
+            return self.load_state_dict(weights)
+        return self.load_state_dict(weights, strict=False)
+
+    def encode_observation(self, dino_features_list, task_cond=None, language_tokens=None, language_mask=None):
+        """Build task and visual tokens shared by all flow integration steps."""
+        use_language = language_tokens is not None
+        if use_language != (language_mask is not None) or (use_language and self.language_conditioner is None):
+            raise ValueError('Instruction features and mask require a language-conditioned model')
+        if dino_features_list is not None and len(dino_features_list) != self.num_dino_layers:
+            raise ValueError(f'Expected {self.num_dino_layers} DINO feature layers')
+        tokens = []
+        if self.use_task_cond or self.language_conditioner is not None:
+            if self.use_task_cond and task_cond is None:
+                raise ValueError('The model requires a VTT task condition')
+            task = self.type_emb_task_cond
+            if self.use_task_cond:
+                task = self.task_cond_proj(task_cond).unsqueeze(1) + task
+            elif dino_features_list is not None:
+                task = task.expand(dino_features_list[0].shape[0], -1, -1)
+            elif not use_language:
+                raise ValueError('Text-only conditioning requires visual or language features')
+            if use_language:
+                task = task + self.language_conditioner.global_update(language_tokens, language_mask)
+            tokens.append(task)
+
+        if dino_features_list is not None:
+            features = ([self.concat_fusion(dino_features_list)] if self.fusion_mode == 'concat'
+                        else dino_features_list)
+            for feat, adapter, type_emb in zip(features, self.dino_adapters, self.type_emb_dino_layers):
+                queries = None
+                if use_language:
+                    base = adapter.query_embed.expand(feat.shape[0], -1, -1)
+                    queries = base + self.language_conditioner.visual_update(base, language_tokens, language_mask)
+                tokens.append(adapter(feat, queries=queries) + type_emb)
+        return torch.cat(tokens, dim=1) if tokens else None
+
     def forward(self,
                 t,
                 noisy_actions,
                 qpos_history=None,
                 dino_features_list=None,    # List[Tensor(B, N_l, feat_dim_l)], ordered as feat_layers
                 task_cond=None,             # (B, task_cond_dim) task condition vector
+                language_tokens=None,       # (B, L, language_dim) frozen instruction features
+                language_mask=None,         # (B, L) true for valid instruction tokens
+                observation_tokens=None,    # precomputed encode_observation output for inference
                 ):
         """
         Returns:
@@ -426,26 +483,10 @@ class VLAModel(nn.Module):
             regs = self.register_tokens.expand(noisy_actions.shape[0], -1, -1)
             tokens_list.append(regs)
 
-        # 2b. Task Condition Token (projected and appended as one extra token)
-        if self.use_task_cond:
-            assert task_cond is not None, "use_task_cond=True but task_cond was not passed to forward"
-            tc = self.task_cond_proj(task_cond).unsqueeze(1)      # (B, 1, hidden_dim)
-            tc = tc + self.type_emb_task_cond
-            tokens_list.append(tc)
-
-        # 3. Multi-layer DINO Feature Tokens
-        #    per_layer: independent adapter per layer; concat: concat + project -> single adapter
-        if dino_features_list is not None:
-            assert len(dino_features_list) == self.num_dino_layers, \
-                f"Expected {self.num_dino_layers} DINO feature layers, got {len(dino_features_list)}"
-            if self.fusion_mode == "concat":
-                fused = self.concat_fusion(dino_features_list)       # (B, N, fusion_out_dim)
-                cond = self.dino_adapters[0](fused)                  # (B, Q, hidden_dim)
-                tokens_list.append(cond + self.type_emb_dino_layers[0])
-            else:
-                for layer_idx, feats in enumerate(dino_features_list):
-                    cond = self.dino_adapters[layer_idx](feats)
-                    tokens_list.append(cond + self.type_emb_dino_layers[layer_idx])
+        if observation_tokens is None:
+            observation_tokens = self.encode_observation(dino_features_list, task_cond, language_tokens, language_mask)
+        if observation_tokens is not None:
+            tokens_list.append(observation_tokens)
 
         # 4. Concat all tokens
         x = torch.cat(tokens_list, dim=1)
@@ -500,6 +541,8 @@ def calc_flow_matching_loss(
     future_feat_target=None,
     use_future_feat=False,
     lambda_future_feat=0.5,
+    language_tokens=None,
+    language_mask=None,
 ):
     """
     Flow Matching Loss (with optional Task Condition + Future-Feature Prediction)
@@ -532,6 +575,8 @@ def calc_flow_matching_loss(
                   noisy_actions=x_t,
                   dino_features_list=dino_features_list,
                   task_cond=task_cond,
+                  language_tokens=language_tokens,
+                  language_mask=language_mask,
                   qpos_history=qpos_history)
 
     pred_v_final = preds["final_pred"]

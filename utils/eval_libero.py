@@ -16,16 +16,22 @@ import numpy as np
 import torch
 from omegaconf import OmegaConf
 
+from models.language_conditioning import InstructionEncoder, language_settings
 from utils.libero_images import preprocess_images
 
 
 SUITES = {'spatial': 'libero_spatial', 'object': 'libero_object', 'goal': 'libero_goal', 'long': 'libero_10'}
 CAMERAS = {'observation.images.image': 'agentview_image',
            'observation.images.wrist_image': 'robot0_eye_in_hand_image'}
+LANGUAGE_MODES = ('correct', 'disabled', 'shuffled')
 
 
 def validate_settings(config):
     settings = config.evaluation
+    language = language_settings(config)
+    mode = settings.get('language_mode', 'correct')
+    if mode not in LANGUAGE_MODES or (mode != 'correct' and language is None):
+        raise ValueError('Set a valid evaluation.language_mode for the language-conditioned model')
     episodes = settings.episodes_per_suite
     if set(episodes) - SUITES.keys() or not episodes or not any(episodes.values()):
         raise ValueError(f"Set an episode budget for at least one of {', '.join(SUITES)}")
@@ -114,6 +120,11 @@ class LiberoPolicy:
         self.cameras = [CAMERAS[name] for name in config.dataset.camera_names]
         self.action_shape = (1, config.common.action_chunk_size, config.common.action_dim)
         self.steps = config.evaluation.denoise_steps
+        language = language_settings(config)
+        self.instruction_encoder = None
+        self.instruction_cache = {}
+        if language is not None and config.evaluation.get('language_mode', 'correct') != 'disabled':
+            self.instruction_encoder = InstructionEncoder(language)
         vision_cfg = config.model.vision_encoder
         encoder, hidden_size, registers, patch_size = ModelFactory.create_vision_encoder(
             vision_cfg.checkpoint_path, self.dtype, self.device)
@@ -139,10 +150,22 @@ class LiberoPolicy:
                 for task_id, name in prepared['task_names'].items()
             }
 
+    def condition_for_task(self, task_language, instruction):
+        task_cond = None if self.task_conditions is None else self.task_conditions[task_key(task_language)]
+        if self.instruction_encoder is None:
+            return task_cond, None, None
+        if instruction not in self.instruction_cache:
+            features, mask = self.instruction_encoder.encode([instruction])
+            self.instruction_cache[instruction] = features.to(self.device, self.dtype), mask.to(self.device)
+        return task_cond, *self.instruction_cache[instruction]
+
     @torch.inference_mode()
-    def predict(self, observation, task_cond, quat2axisangle):
+    def predict(self, observation, condition, quat2axisangle):
         pixels = policy_images(observation, self.cameras, self.image_size)
         features = self.wrapper.get_vision_features(pixels.unsqueeze(0))
+        task_cond, language_tokens, language_mask = condition
+        action_model = self.wrapper.action_model
+        observation_tokens = action_model.encode_observation(features, task_cond, language_tokens, language_mask)
         state = policy_state(observation, quat2axisangle)
         state = torch.as_tensor(state, device=self.device, dtype=self.dtype).reshape(1, 1, -1)
         state = self.wrapper.normalize_state(state)
@@ -150,9 +173,9 @@ class LiberoPolicy:
         actions = torch.randn(self.action_shape, device=self.device, dtype=self.dtype)
         times = torch.linspace(0, 1, self.steps + 1, device=self.device, dtype=self.dtype)
         for i in range(self.steps):
-            output = self.wrapper.action_model(
+            output = action_model(
                 t=times[i:i+1], noisy_actions=actions, qpos_history=state,
-                dino_features_list=features, task_cond=task_cond)
+                observation_tokens=observation_tokens)
             actions = actions + output['final_pred'] * (times[i+1] - times[i])
         actions = self.wrapper.denormalize_action(actions)[0].float().cpu().numpy()
         # Dataset: 0 = closed, 1 = open. LIBERO: +1 = closed, -1 = open.
@@ -178,6 +201,9 @@ class ReferenceFeedbackLiberoPolicy:
         }
         self.model = ReferenceFeedbackPolicy(config).to(self.device).eval()
         self.model.load_state_dict(checkpoint['model_state_dict'])
+
+    def condition_for_task(self, task_language, instruction):
+        return self.task_conditions[task_key(task_language)]
 
     @torch.inference_mode()
     def predict(self, observation, task_id, quat2axisangle):
@@ -252,6 +278,7 @@ def evaluate(config, checkpoint_path, output_path, local_rollouts=None):
     use_reference_feedback = config.model.get('architecture') == 'reference_feedback'
     policy_class = ReferenceFeedbackLiberoPolicy if use_reference_feedback else LiberoPolicy
     policy = policy_class(config, checkpoint)
+    language_mode = settings.get('language_mode', 'correct') if language_settings(config) is not None else None
     action_from_plan = None
     if use_reference_feedback:
         def action_from_plan(plan, step, observation):
@@ -276,7 +303,12 @@ def evaluate(config, checkpoint_path, output_path, local_rollouts=None):
             if not episodes:
                 continue
             task = task_suite.get_task(task_id)
-            task_cond = None if policy.task_conditions is None else policy.task_conditions[task_key(task.language)]
+            instruction = task.language
+            if language_mode == 'shuffled':
+                instruction = task_suite.get_task((task_id + 1) % n_tasks).language
+                if task_key(instruction) == task_key(task.language):
+                    raise ValueError('Shuffled instruction matches the original task instruction')
+            condition = policy.condition_for_task(task.language, instruction)
             problem_dir = Path(get_libero_path('bddl_files')) / task.problem_folder
             init_file = Path(get_libero_path('init_states')) / task.problem_folder / task.init_states_file
             # The installed benchmark's trusted initial states may contain NumPy objects.
@@ -287,6 +319,7 @@ def evaluate(config, checkpoint_path, output_path, local_rollouts=None):
             env = OffScreenRenderEnv(bddl_file_name=str(problem_dir / task.bddl_file),
                                      camera_heights=settings.render_size, camera_widths=settings.render_size)
             successes = steps = 0
+            rollouts = []
             try:
                 for episode, index in enumerate(indices, start=1):
                     seed = (settings.seed + trial) % 2**32
@@ -298,20 +331,25 @@ def evaluate(config, checkpoint_path, output_path, local_rollouts=None):
                                  if local_rollouts is not None else nullcontext((None, None)))
                     with recording as (on_step, finish):
                         success, duration = run_episode(
-                            env, states[int(index)], lambda obs: policy.predict(obs, task_cond, quat2axisangle),
+                            env, states[int(index)], lambda obs: policy.predict(obs, condition, quat2axisangle),
                             max_steps, settings.execution_horizon, action_from_plan, on_step=on_step)
                         if finish is not None:
                             finish(success)
                     successes += int(success)
                     steps += duration
+                    rollouts.append({'initial_state_index': int(index), 'seed': seed,
+                                     'success': success, 'steps': duration})
             finally:
                 env.close()
             results.append({'task_id': task_id, 'task': task.language, 'episodes': episodes,
-                            'successes': successes, 'steps': steps, 'success_rate': successes / episodes})
+                            'instruction': instruction if language_mode in ('correct', 'shuffled') else None,
+                            'successes': successes, 'steps': steps, 'success_rate': successes / episodes,
+                            'rollouts': rollouts})
             print(f"{suite} task {task_id}: {successes}/{episodes}", flush=True)
         suites[suite] = {**summarize(results), 'tasks': results}
 
     result = {'epoch': epoch, 'global_step': global_step, 'seconds': time.monotonic() - started,
+              'language_mode': language_mode,
               'suites': suites, 'overall': summarize(list(suites.values())),
               'macro_success_rate': sum(s['success_rate'] for s in suites.values()) / len(suites)}
     temporary = output_path.with_suffix('.tmp')

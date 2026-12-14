@@ -70,6 +70,8 @@ def run_evaluation(checkpoint, config, output_dir, videos_per_outcome):
 
 
 def main():
+    from utils.eval_libero import LANGUAGE_MODES, SUITES, validate_settings
+
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--checkpoint', nargs='+', action='extend', type=Path, required=True,
                         help='Checkpoint files or training run directories')
@@ -82,7 +84,10 @@ def main():
     parser.add_argument('--device', help='Override the inference device, for example cpu or cuda:0')
     parser.add_argument('--cuda-visible-devices', help='Override GPU visibility for the evaluator')
     parser.add_argument('--renderer', choices=('osmesa', 'egl'), help='Override the simulator renderer')
+    parser.add_argument('--seed', type=int, help='Override the simulator and action-sampling seed')
     parser.add_argument('--norm-stats-path', type=Path, help='Path to the prepared LIBERO stats and VTT file')
+    parser.add_argument('--language-mode', choices=LANGUAGE_MODES,
+                        help='Use the correct, disabled or mismatched instruction with a language checkpoint')
     parser.add_argument('--suites', nargs='+', help='Suites to run: spatial, object, goal, long')
     parser.add_argument('--tasks', nargs='+', default=[], metavar='SUITE=IDS',
                         help='Select zero-based task IDs, for example spatial=0,2,5')
@@ -91,8 +96,6 @@ def main():
     args = parser.parse_args()
     if args.videos_per_outcome < 0:
         parser.error('--videos-per-outcome must be non-negative')
-    from utils.eval_libero import SUITES, validate_settings
-
     try:
         paths = checkpoint_paths(args.checkpoint)
         selected = set(args.suites or SUITES)
@@ -111,7 +114,7 @@ def main():
         config = OmegaConf.load(config_path)
         if config.get('dataset', {}).get('type') != 'libero' or 'evaluation' not in config:
             parser.error(f'Expected a LIBERO training config with evaluation settings: {config_path}')
-        for field in ('device', 'cuda_visible_devices', 'renderer'):
+        for field in ('device', 'cuda_visible_devices', 'renderer', 'language_mode', 'seed'):
             value = getattr(args, field)
             if value is not None:
                 config.evaluation[field] = value
